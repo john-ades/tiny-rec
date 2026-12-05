@@ -1,0 +1,610 @@
+openapi: 3.1.0
+info:
+  title: Tiny Rec live API
+  version: '1.0.0'
+  description: |
+    A trusted host service submits documents, declares action semantics, requests
+    recommendations, and delivers voluntarily generated events. Its bearer credential
+    selects the app namespace for every ID, policy, profile, token and request.
+security:
+  - appBearer: []
+paths:
+  /v1/documents/{document_id}:
+    parameters:
+      - $ref: '#/components/parameters/DocumentId'
+    put:
+      operationId: putDocument
+      summary: Replace a catalog document
+      description: |
+        Send the complete current document. Compare revisions with both the stored
+        document and any tombstone. Repeating the current revision and content is
+        idempotent. An older revision or conflicting reuse of a revision returns 409.
+        A 200 publishes all searchable parts and the visibility change together.
+        On an indexing failure return 503 and keep the last published revision.
+        Always enforce current visibility during serving. Validate supplied vectors
+        against a supported space and dimension before publication.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocumentWrite'
+      responses:
+        '200':
+          $ref: '#/components/responses/RevisionCommitted'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    delete:
+      operationId: deleteDocument
+      summary: Withdraw a document at a new revision
+      description: |
+        Commit a tombstone even if the document has not arrived yet. Repeating
+        that tombstone is idempotent. Older writes cannot bring the document back.
+        Serving excludes the withdrawn revision even while an index refresh is pending.
+      parameters:
+        - name: revision
+          in: query
+          required: true
+          description: Monotonically increasing document revision for the withdrawal.
+          schema:
+            $ref: '#/components/schemas/Revision'
+      responses:
+        '200':
+          $ref: '#/components/responses/RevisionCommitted'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/surfaces/{surface}/policy:
+    parameters:
+      - name: surface
+        in: path
+        required: true
+        schema:
+          $ref: '#/components/schemas/Id'
+    put:
+      operationId: putSurfacePolicy
+      summary: Publish a complete policy revision
+      description: |
+        A successful write activates this complete revision atomically. Replaying the
+        current revision with identical content is idempotent. Reject a conflicting
+        or stale revision. An objective referencing an unmapped action is invalid.
+        Previously issued decisions retain their policy revision for later feedback.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyWrite'
+      responses:
+        '200':
+          $ref: '#/components/responses/RevisionCommitted'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/recommend:
+    post:
+      operationId: recommend
+      summary: Select an ordered list of currently eligible documents
+      description: |
+        The host supplies the authenticated actor or its own guest identity and the
+        access scope for this request. Intersect that scope with live documents and
+        active exclusions. A matching retry of request_id returns the same pinned response while valid.
+        Changed request contents return 409 idempotency_conflict. An expired or
+        superseded decision returns 409 decision_superseded, including when an item
+        has become ineligible. A new selection needs a fresh request_id. Record assignment before
+        returning. The host reports actual exposure separately with $visible.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecommendRequest'
+      responses:
+        '200':
+          description: Ordered recommendations, possibly fewer than limit, including zero.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecommendResponse'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UnknownSurface'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+  /v1/events:
+    post:
+      operationId: ingestEvents
+      summary: Record an actor's observations, state changes and outcomes
+      description: |
+        The batch shares an actor, surface and policy revision. Validate the entire
+        JSON body against EventBatch first. Schema violations return 400 before any
+        writes. An unknown policy revision on a known surface returns 409. Otherwise
+        return one result per row in input order. A row that fails policy, attribution
+        or outcome-emitter checks is rejected without discarding valid siblings.
+        Retrying after a lost response is safe using the original event IDs.
+        
+        An accepted event ID belongs to one immutable payload in the app namespace.
+        An identical retry is duplicate. Conflicting reuse is rejected. An unmapped
+        app action is ignored. $visible is a reserved system action that requires
+        an impression token. Every supplied token must match the app, actor, surface,
+        document and decision's pinned policy revision. Tokenless organic actions
+        may update the actor's profile but receive no decision attribution.
+        
+        A mapped state action requires state_revision and a boolean event value. True
+        sets the state and false unsets it. The configured weight is fixed. Order
+        state updates by revision within the same app, actor, document and state key.
+        Outcomes require a trusted outcome emitter, occurrence_id, occurrence_revision
+        and status. A retraction targets the same occurrence. Ignore stale revisions
+        and reject conflicting reuse of the current revision for a state or occurrence.
+        A maximum observation requires a nonnegative numeric value. Store occurrence
+        time independently of server receipt time.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventBatch'
+      responses:
+        '200':
+          description: Row-level results and committed actor profile revision.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventBatchResponse'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/UnknownSurface'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+components:
+  securitySchemes:
+    appBearer:
+      type: http
+      scheme: bearer
+      description: App-scoped service credential held by the host backend.
+  parameters:
+    DocumentId:
+      name: document_id
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/Id'
+  responses:
+    RevisionCommitted:
+      description: The resource revision has been committed.
+      content:
+        application/json:
+          schema:
+            type: object
+            additionalProperties: false
+            required: [revision]
+            properties:
+              revision:
+                $ref: '#/components/schemas/Revision'
+    Invalid:
+      description: The request is malformed or fails validation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unauthenticated:
+      description: A valid app credential is required.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Forbidden:
+      description: The credential is not permitted to perform this operation.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    UnknownSurface:
+      description: The surface has no published policy. An empty actions mapping is valid for retrieval-only use.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example:
+            code: unknown_surface
+            message: This surface has no published policy.
+    Conflict:
+      description: The supplied revision, request identity or prior decision conflicts with current state.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    Unavailable:
+      description: Temporarily unable to commit or serve the required state. Preserve IDs on retry.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+  schemas:
+    Id:
+      type: string
+      minLength: 1
+    Revision:
+      type: integer
+      minimum: 1
+      maximum: 9223372036854775807
+    ProfileRevision:
+      type: integer
+      minimum: 0
+      maximum: 9223372036854775807
+      description: Zero is valid for an actor without any applied changes.
+    Error:
+      type: object
+      additionalProperties: false
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+    Actor:
+      type: object
+      additionalProperties: false
+      required: [kind, id]
+      properties:
+        kind:
+          enum: [user, guest]
+          type: string
+        id:
+          $ref: '#/components/schemas/Id'
+    DocumentWrite:
+      type: object
+      additionalProperties: false
+      required: [revision, parts]
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        visibility:
+          type: string
+          enum: [public, restricted]
+          default: restricted
+          description: Public documents are eligible for the app's public pool.
+        metadata:
+          type: object
+          additionalProperties: true
+        parts:
+          type: array
+          minItems: 1
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/TextPart'
+              - $ref: '#/components/schemas/VectorPart'
+    TextPart:
+      type: object
+      additionalProperties: false
+      required: [name, text]
+      properties:
+        name:
+          $ref: '#/components/schemas/Id'
+        text:
+          type: string
+          minLength: 1
+    VectorPart:
+      type: object
+      additionalProperties: false
+      required: [name, vector, space_id]
+      properties:
+        name:
+          $ref: '#/components/schemas/Id'
+        vector:
+          type: array
+          minItems: 1
+          items:
+            type: number
+        space_id:
+          $ref: '#/components/schemas/Id'
+          description: Identifies a compatible embedding space and its dimension.
+    PolicyWrite:
+      type: object
+      additionalProperties: false
+      required: [revision, actions]
+      properties:
+        revision:
+          $ref: '#/components/schemas/Revision'
+        actions:
+          type: object
+          description: Action names are app-defined. An empty mapping supports retrieval-only surfaces. The system reserves $visible.
+          propertyNames:
+            allOf:
+              - $ref: '#/components/schemas/Id'
+              - not:
+                  const: '$visible'
+          additionalProperties:
+            oneOf:
+              - $ref: '#/components/schemas/ObservationAction'
+              - $ref: '#/components/schemas/StateAction'
+              - $ref: '#/components/schemas/OutcomeAction'
+        context_matches:
+          type: object
+          description: |
+            Optional fixed ranking boosts for this surface, keyed by a top-level
+            request context field. Each rule matches a string to an equal string
+            or a member of a string array in document metadata. Comparisons are
+            case-sensitive. Missing, unknown or unsupported values contribute zero.
+            Each rule contributes at most once per candidate. The sum of all
+            configured boosts must be at most 1 or the policy write returns 400.
+          propertyNames:
+            $ref: '#/components/schemas/Id'
+          additionalProperties:
+            type: object
+            additionalProperties: false
+            required: [document_field, boost]
+            properties:
+              document_field:
+                $ref: '#/components/schemas/Id'
+                description: Top-level key in document metadata.
+              boost:
+                type: number
+                exclusiveMinimum: 0
+                maximum: 1
+        objective:
+          type: object
+          additionalProperties: false
+          required: [action, window_seconds]
+          description: The action must exist in this revision's actions mapping.
+          properties:
+            action:
+              $ref: '#/components/schemas/Id'
+            window_seconds:
+              type: integer
+              minimum: 1
+    Weight:
+      type: number
+      minimum: -1
+      maximum: 1
+      description: Signed utility on the app's scale. Observations use this as their maximum contribution in magnitude.
+    ObservationAction:
+      type: object
+      additionalProperties: false
+      required: [kind, weight, reducer]
+      properties:
+        kind:
+          const: observation
+        weight:
+          $ref: '#/components/schemas/Weight'
+        reducer:
+          type: string
+          enum: [presence, maximum]
+          description: |
+            Within the evidence window for an app, actor, surface, document and
+            action, presence contributes its weight once. Maximum uses the largest
+            observed value divided by saturates_at, capped at one, times the weight.
+            A visit ID or impression token cannot start a new window.
+        saturates_at:
+          type: number
+          exclusiveMinimum: 0
+      if:
+        properties:
+          reducer:
+            const: maximum
+      then:
+        required: [saturates_at]
+      else:
+        not:
+          required: [saturates_at]
+    StateAction:
+      type: object
+      additionalProperties: false
+      required: [kind, weight, key]
+      properties:
+        kind:
+          const: state
+        weight:
+          $ref: '#/components/schemas/Weight'
+        key:
+          $ref: '#/components/schemas/Id'
+        control:
+          type: string
+          enum: [hide]
+          description: Excludes the event's document while the state is active. V1 state targets are document IDs.
+    OutcomeAction:
+      type: object
+      additionalProperties: false
+      required: [kind, weight]
+      properties:
+        kind:
+          const: outcome
+        weight:
+          $ref: '#/components/schemas/Weight'
+    Eligibility:
+      description: |
+        Public selects only the app's public documents. Allowlist selects only
+        live documents explicitly listed by the trusted host, including any
+        restricted documents the actor may see. An empty allowlist yields no items.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [mode]
+          properties:
+            mode:
+              const: public
+        - type: object
+          additionalProperties: false
+          required: [mode, document_ids]
+          properties:
+            mode:
+              const: allowlist
+            document_ids:
+              type: array
+              uniqueItems: true
+              items:
+                $ref: '#/components/schemas/Id'
+    RecommendRequest:
+      type: object
+      additionalProperties: false
+      required: [request_id, actor, surface, limit, eligibility]
+      properties:
+        session_id:
+          $ref: '#/components/schemas/Id'
+        seed_document_ids:
+          type: array
+          uniqueItems: true
+          description: Optional request-scoped positive examples within the host-authorized catalog scope. A seed never grants access to another document.
+          items:
+            $ref: '#/components/schemas/Id'
+        request_id:
+          $ref: '#/components/schemas/Id'
+        actor:
+          $ref: '#/components/schemas/Actor'
+        surface:
+          $ref: '#/components/schemas/Id'
+        limit:
+          type: integer
+          minimum: 1
+        eligibility:
+          $ref: '#/components/schemas/Eligibility'
+        context:
+          type: object
+          additionalProperties: true
+          description: |
+            Optional decision-time facts supplied by the trusted host. Fixed
+            scoring reads only string fields declared in the surface's
+            context_matches. The host chooses local time, season and region
+            conventions. Context never grants eligibility.
+          example:
+            daypart: morning
+            season: winter
+            region: nyc
+        min_profile_revision:
+          $ref: '#/components/schemas/ProfileRevision'
+          description: Lowest acceptable committed revision for this actor. Return 503 profile_watermark_unavailable if temporarily unable to honor it.
+    RecommendResponse:
+      type: object
+      additionalProperties: false
+      required: [decision_id, policy_revision, profile_revision, items]
+      properties:
+        decision_id:
+          $ref: '#/components/schemas/Id'
+        policy_revision:
+          $ref: '#/components/schemas/Revision'
+        profile_revision:
+          $ref: '#/components/schemas/ProfileRevision'
+        items:
+          type: array
+          description: Ranked best first, with unique document IDs.
+          items:
+            type: object
+            additionalProperties: false
+            required: [document_id, document_revision, impression_token]
+            properties:
+              document_id:
+                $ref: '#/components/schemas/Id'
+              document_revision:
+                $ref: '#/components/schemas/Revision'
+              impression_token:
+                $ref: '#/components/schemas/Id'
+    Event:
+      type: object
+      additionalProperties: false
+      required: [event_id, action, document_id, occurred_at]
+      properties:
+        event_id:
+          $ref: '#/components/schemas/Id'
+        action:
+          $ref: '#/components/schemas/Id'
+        document_id:
+          $ref: '#/components/schemas/Id'
+        occurred_at:
+          type: string
+          format: date-time
+        impression_token:
+          $ref: '#/components/schemas/Id'
+        visit_id:
+          $ref: '#/components/schemas/Id'
+        value:
+          type: [boolean, number]
+        state_revision:
+          $ref: '#/components/schemas/Revision'
+        occurrence_id:
+          $ref: '#/components/schemas/Id'
+        status:
+          type: string
+          enum: [confirmed, retracted]
+        occurrence_revision:
+          $ref: '#/components/schemas/Revision'
+      if:
+        properties:
+          action:
+            const: '$visible'
+      then:
+        required: [impression_token]
+    EventBatch:
+      type: object
+      additionalProperties: false
+      required: [actor, surface, policy_revision, events]
+      properties:
+        session_id:
+          $ref: '#/components/schemas/Id'
+        actor:
+          $ref: '#/components/schemas/Actor'
+        surface:
+          $ref: '#/components/schemas/Id'
+        policy_revision:
+          $ref: '#/components/schemas/Revision'
+        events:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Event'
+    EventBatchResponse:
+      type: object
+      additionalProperties: false
+      required: [profile_revision, results]
+      properties:
+        profile_revision:
+          $ref: '#/components/schemas/ProfileRevision'
+        results:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [event_id, status]
+            properties:
+              event_id:
+                $ref: '#/components/schemas/Id'
+              status:
+                type: string
+                enum: [accepted, duplicate, ignored, rejected]
+              code:
+                type: string

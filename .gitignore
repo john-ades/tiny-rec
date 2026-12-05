@@ -1,0 +1,45 @@
+# Local agent instructions, tools and research records
+AGENTS.md
+AGENTS.*.md
+CLAUDE.md
+GEMINI.md
+SKILL.md
+*.agent.md
+copilot-instructions.md
+.agent/
+.agents/
+agents/
+.skills/
+skills/
+.codex/
+.claude/
+.gemini/
+.cursor/
+.project_local/
+/REPO_CONVENTIONS.md
+/logs/
+/runs/
+
+# Service data and credentials
+.tiny-rec/
+credentials.json
+*-credentials.json
+.env
+.env.*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+
+# Python environments, caches and distribution artifacts
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.cache/
+*.egg-info/
+/build/
+/dist/

@@ -1,0 +1,82 @@
+"""The event ledger and all serving snapshots share one transactional SQLite store."""
+
+import hashlib
+import json
+import sqlite3
+from pathlib import Path
+
+
+def packed(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def digest(obj):
+    return hashlib.sha256(packed(obj).encode()).hexdigest()
+
+
+def connect(path):
+    db = sqlite3.connect(path, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA foreign_keys=ON")
+    return db
+
+
+def initialize(path):
+    from .learning import init_learning
+
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    db = connect(path)
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS documents (
+          app TEXT, id TEXT, revision INTEGER, fingerprint TEXT, body TEXT,
+          vectors BLOB, length INTEGER, PRIMARY KEY(app,id));
+        CREATE TABLE IF NOT EXISTS catalogs (app TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS policies (
+          app TEXT, surface TEXT, revision INTEGER, body TEXT NOT NULL,
+          PRIMARY KEY(app,surface,revision));
+        CREATE TABLE IF NOT EXISTS profiles (
+          app TEXT, actor TEXT, revision INTEGER, PRIMARY KEY(app,actor));
+        CREATE TABLE IF NOT EXISTS decisions (
+          app TEXT, request_id TEXT, actor TEXT, surface TEXT, policy_revision INTEGER,
+          created REAL, fingerprint TEXT, response TEXT, audit TEXT, vw_version INTEGER,
+          PRIMARY KEY(app,request_id));
+        CREATE INDEX IF NOT EXISTS decisions_scope ON decisions(app,surface,policy_revision,created);
+        CREATE TABLE IF NOT EXISTS impressions (
+          token TEXT PRIMARY KEY, app TEXT, request_id TEXT, actor TEXT, surface TEXT,
+          policy_revision INTEGER, document_id TEXT, context TEXT, doc_length INTEGER);
+        CREATE INDEX IF NOT EXISTS imp_request ON impressions(app,request_id);
+        CREATE TABLE IF NOT EXISTS events (
+          app TEXT, actor TEXT, surface TEXT, policy_revision INTEGER, event_id TEXT,
+          document_id TEXT, occurred REAL, received REAL, body TEXT, decision_context TEXT,
+          doc_length INTEGER, effective INTEGER, fingerprint TEXT, token TEXT,
+          PRIMARY KEY(app,event_id));
+        CREATE INDEX IF NOT EXISTS events_token ON events(app,token,occurred);
+        CREATE INDEX IF NOT EXISTS events_scope ON events(app,surface,policy_revision,occurred);
+        CREATE INDEX IF NOT EXISTS events_actor ON events(app,actor,surface,policy_revision,document_id,occurred);
+        CREATE TABLE IF NOT EXISTS states (
+          app TEXT, actor TEXT, document_id TEXT, key TEXT, revision INTEGER,
+          value INTEGER, weight REAL, hide INTEGER, PRIMARY KEY(app,actor,document_id,key));
+        CREATE TABLE IF NOT EXISTS occurrences (
+          app TEXT, action TEXT, id TEXT, actor TEXT, document_id TEXT, revision INTEGER,
+          status TEXT, weight REAL, PRIMARY KEY(app,action,id));
+        CREATE INDEX IF NOT EXISTS occurrences_actor ON occurrences(app,actor);
+        CREATE TABLE IF NOT EXISTS evidence (
+          app TEXT, actor TEXT, surface TEXT, document_id TEXT, action TEXT, origin REAL,
+          peak REAL, weight REAL, visit_id TEXT, policy_revision INTEGER,
+          PRIMARY KEY(app,actor,surface,document_id,action));
+        CREATE TABLE IF NOT EXISTS coverage (
+          app TEXT, surface TEXT, start REAL, end REAL, CHECK(end>=start),
+          PRIMARY KEY(app,surface,start,end));
+        CREATE TABLE IF NOT EXISTS vw_versions (
+          app TEXT, surface TEXT, policy_revision INTEGER, version INTEGER, model BLOB,
+          diagnostics TEXT, created REAL, PRIMARY KEY(app,surface,policy_revision,version));
+        CREATE TABLE IF NOT EXISTS vw_active (
+          app TEXT, surface TEXT, policy_revision INTEGER, version INTEGER,
+          PRIMARY KEY(app,surface,policy_revision));
+        """)
+        init_learning(db)
+        db.commit()
+    finally:
+        db.close()
