@@ -310,17 +310,3 @@ def test_onboarding_uses_public_sources_outside_feed_scope(api):
             ]
         )
     assert max(d["prior"] for d in audit["candidates"]) <= 0.18 + 1e-8
-
-
-def test_weekly_is_scoped_and_idempotent(api):
-    from tiny_rec.maintenance import weekly
-
-    _, path, now, *_ = api
-    first = weekly(path, now[0])
-    assert {tuple(r["scope"]) for r in first["checked"]} == {
-        ("one", "home", 1),
-        ("two", "home", 1),
-    }
-    assert all(r["logistic"]["status"] == "insufficient" for r in first["checked"])
-    assert weekly(path, now[0] + 50)["checked"] == []
-    assert len(weekly(path, now[0] + 7 * 86400)["checked"]) == 2

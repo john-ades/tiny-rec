@@ -1,6 +1,7 @@
 from datetime import UTC, datetime
 
 import numpy as np
+import pytest
 
 from tiny_rec import bandit, engine, store
 
@@ -103,57 +104,58 @@ def test_attribution_requires_visible_and_mature_and_tracks_organic_undo(tmp_pat
             organic=True,
         )
         rows, _ = bandit._rewards(db, ("app", "home", 1), 110)
-        assert rows[0]["rewards"] == [0, None] and rows[0]["matured_at"] == 109
+        assert rows[0]["rewards"] == [0, None]
         assert bandit._rewards(db, ("app", "home", 1), 107)[0][0]["rewards"] == [
             1,
             None,
         ]
 
 
-def test_offline_rebuild_persists_vw_rollback_and_retry(tmp_path):
-    p = tmp_path / "versions.sqlite3"
-    store.initialize(p)
-    db = store.connect(p)
+def test_train_is_separate_from_activation(tmp_path):
+    path = tmp_path / "versions.sqlite3"
+    store.initialize(path)
+    db = store.connect(path)
     svc = engine.Engine(VectorFixture())
+    scope = ("app", "home", 1)
     with db:
         install(db, svc, {"kind": "outcome", "weight": 1})
-        db.execute("INSERT INTO coverage VALUES ('app','home',0,99999)")
-        for i in range(1000):
-            t = i * 10
+        db.execute("INSERT INTO coverage VALUES ('app','home',0,500)")
+        assert bandit.train(db, *scope, 200)["version"] is None
+        for i in range(20):
             actor = f"u{i}"
-            item = select(db, svc, actor, str(i), t, 1)[0]
-            send(db, actor, f"v{i}", item, t + 1, "$visible")
-            if item["document_id"] == "b":
+            item = select(db, svc, actor, str(i), 100, 1)[0]
+            send(db, actor, f"v{i}", item, 101, "$visible")
+            if i % 2:
                 send(
                     db,
                     actor,
-                    f"o{i}",
+                    f"goal{i}",
                     item,
-                    t + 2,
+                    102,
                     "goal",
-                    occurrence_id=f"occ{i}",
+                    occurrence_id=str(i),
                     occurrence_revision=1,
                     status="confirmed",
                 )
-    batch = bandit.update(db, "app", "home", 1, 10001)
-    assert batch["status"] == "promoted", batch
-    assert batch["active"] == 1 and batch["version"] == 1
+        assert bandit.train(db, *scope, 200)["version"] == 1
+        assert bandit.versions(db, *scope)["active"] == 0
+        assert bandit.train(db, *scope, 201)["version"] == 2
+        assert bandit.promote(db, *scope, 1) == 1
+        with pytest.raises(ValueError):
+            bandit.promote(db, *scope, 2)
     db.close()
-    db = store.connect(p)
+    db = store.connect(path)
     try:
-        assert bandit.versions(db, "app", "home", 1)["active"] == 1
-        assert len(bandit.versions(db, "app", "home", 1)["versions"]) == 1
-        assert bandit.update(db, "app", "home", 1, 10005)["status"] == "no_new_data"
         with db:
-            top = select(db, svc, "fresh", "check", 10010, 2)
-            assert len(top) == 2
+            assert bandit.versions(db, *scope)["active"] == 1
+            assert len(select(db, svc, "fresh", "check", 210, 2)) == 2
             assert (
                 db.execute(
                     "SELECT vw_version FROM decisions WHERE request_id='check'"
                 ).fetchone()[0]
                 == 1
             )
-        assert bandit.rollback(db, "app", "home", 1) == 0
-        assert bandit.status(db, "app", "home", 1)["active"] == 0
+            assert bandit.rollback(db, *scope) == 0
+            assert bandit.versions(db, *scope)["active"] == 0
     finally:
         db.close()

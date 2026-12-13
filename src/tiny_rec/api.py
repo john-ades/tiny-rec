@@ -1,8 +1,6 @@
 """HTTP contract and authentication for a trusted application backend."""
 
-import asyncio
 import time
-from contextlib import asynccontextmanager, suppress
 from functools import lru_cache
 from importlib.resources import files
 
@@ -28,27 +26,12 @@ def validator(name):
     )
 
 
-def create_app(
-    db_path, credentials, clock=None, encoder=None, *, schedule_checks=False
-):
+def create_app(db_path, credentials, clock=None, encoder=None):
     initialize(db_path)
     core = engine.Engine(encoder if encoder is not None else GraniteEncoder())
     now = clock or time.time
 
-    @asynccontextmanager
-    async def lifespan(_):
-        from .maintenance import schedule
-
-        task = asyncio.create_task(schedule(db_path)) if schedule_checks else None
-        try:
-            yield
-        finally:
-            if task:
-                task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await task
-
-    api = FastAPI(title="Tiny Rec", lifespan=lifespan)
+    api = FastAPI(title="Tiny Rec")
     api.openapi = lambda: CONTRACT
 
     @api.exception_handler(engine.Failure)

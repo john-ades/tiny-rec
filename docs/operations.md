@@ -28,45 +28,29 @@ rec inspect --db "$DB" --app demo --surface home --revision 1 \
 
 Add `--version N` to inspect a frozen logistic scorer, or `--version 0` for the fixed rules. `--as-of` accepts a Unix timestamp or an ISO 8601 date and time with a timezone. A `null` visit response means no matching snapshot was available by that time.
 
-## Review training and activation
+## Train and activate a model
 
-Training uses the objective in the published policy. Before counting opportunities for that objective, the host attests the closed intervals during which it captured outcomes reliably. Set `START` and `END` to verified timestamps such as `2026-01-08T00:00:00Z`. The interval must already have ended.
+The server uses your current model until you explicitly activate another version. Each model belongs to one app, surface and policy revision. The logistic model estimates interest from visits. VW chooses the ordered feed.
+
+Set `START` and `END` to the limits of a closed interval when the host reliably captured the policy's target action. Use Unix seconds or timestamps with a timezone. Record separate intervals around gaps.
 
 ```sh
 rec coverage --db "$DB" --app demo --surface home --start "$START" --end "$END"
-rec weekly-check --db "$DB"
+MODEL=logistic  # or vw
+rec train --db "$DB" --app demo --surface home --revision 1 --model "$MODEL"
+rec versions --db "$DB" --app demo --surface home --revision 1 --model "$MODEL"
 ```
 
-A running `serve` checks on Sundays between 03:00 and 04:00 UTC. The on-demand `weekly-check` uses the same logic. It trains on a database snapshot and records one completed review per current surface revision per UTC week. A sparse or inconclusive review can leave the current model active.
+Training uses recorded events after their outcome windows close. If the data is insufficient, no version is created. A trained version has been fitted to those events. Its effect on future recommendations is unknown. Training holds a SQLite write transaction, so run it during a quiet period.
 
-| Task | Command |
-| --- | --- |
-| Train and validate a logistic candidate | `rec train --db "$DB" --app demo --surface home --revision 1 --model logistic` |
-| Activate an eligible logistic version | `rec promote --db "$DB" --app demo --surface home --revision 1 --model logistic --version "$VERSION"` |
-| Evaluate a VW batch update | `rec train --db "$DB" --app demo --surface home --revision 1 --model vw` |
-| Restore the previous active version | `rec rollback --db "$DB" --app demo --surface home --revision 1 --model "$MODEL"` |
-
-Use the eligible candidate number from the logistic review for `VERSION`. Logistic activation is explicit. A VW batch automatically activates the new selector when its validation passes. For rollback, set `MODEL` to `logistic` or `vw` and use `versions` afterward to see the active version. Explicit user state such as a bookmark retains its configured weight after logistic activation.
-
-## Run the optional simulator
-
-From a checkout, enable the `simulation` extra for this command. The simulator uses the real encoder, API, SQLite store, and ranking code with two synthetic applications. The first run needs the same cached model files or network access as the server.
+Set `VERSION` to the version number you intend to serve. Activation requires the same active model that was in place at training time.
 
 ```sh
-uv run --locked --no-dev --extra simulation tiny-rec simulate --seed 42
+rec promote --db "$DB" --app demo --surface home --revision 1 --model "$MODEL" --version "$VERSION"
 ```
 
-To use a local wheel, activate your Python 3.11 virtual environment, then install the wheel with the same extra.
+To restore the previous active version, run the following command.
 
 ```sh
-uv pip install './dist/tiny_rec-0.1.0-py3-none-any.whl[simulation]'
-tiny-rec simulate --seed 42
+rec rollback --db "$DB" --app demo --surface home --revision 1 --model "$MODEL"
 ```
-
-Open `runs/seed-42/report.html` in a browser. It displays the evaluation chart and links to the JSON results and the trained SQLite snapshot. Use `--output PATH` to write to a different directory and keep an earlier replay. You can inspect the exported database directly.
-
-```sh
-rec versions --db runs/seed-42/simulation.sqlite --app reader --surface read-next --revision 1
-```
-
-The report shows how well early observations predict each simulated app's outcome, then measures how the feed changes outcomes in later simulated visits. Results describe those fixtures. Catalog capacity, latency, and effects on real readers depend on your deployment.

@@ -20,21 +20,23 @@ Leave the server running. From a second terminal in the same checkout, run the e
 TINY_REC_TOKEN=local-demo-token uv run --locked --no-dev python examples/first_feed.py
 ```
 
-The example publishes three documents, records a gardening signup choice, and asks for two articles. It prints the ranked IDs and the title of the first card, then simulates opening that card. You should see `Feedback: accepted, accepted`. Run it again to try a fresh reader against the same catalog. [First-feed example](examples/first_feed.py).
+The example publishes three documents, records a gardening signup choice, and asks for two articles. It prints the ranked IDs and the title of the first card, then records that the card was displayed. You should see `Feedback: accepted`. Run it again to try a fresh reader against the same catalog. [First-feed example](examples/first_feed.py).
 
 The server listens at `127.0.0.1:8000`. The quickstart uses its own database. If you start the server at a different address, set `TINY_REC_URL` to its base URL when running the example. To try the API interactively, open the local API explorer and use **Authorize** to enter the demo token. [Interactive API](http://127.0.0.1:8000/docs).
 
 ## Integrate with your backend
 
+Use `POST /v1/recommend` for both feeds and reranking. Use `public` for the public catalog or `allowlist` for specific authorized documents. Send actual views, actions and corrections to `POST /v1/events`. Personalization starts immediately. Training and activating a shared model are separate, manual steps.
+
 | Task | Where to start |
 | --- | --- |
 | Configure credentials, publish a catalog and policy, request a feed, and deliver events | [API setup and usage](docs/api.md) |
 | Look up request fields, response types, and error codes | [OpenAPI contract](src/tiny_rec/openapi.yaml) |
-| Inspect a decision, train and roll back models, or run the optional simulator | [Operations guide](docs/operations.md) |
+| Inspect a decision, train, activate or roll back a model | [Operations guide](docs/operations.md) |
 
 ## Development
 
-The installable package lives in `src/tiny_rec/`. The simulator and its report generator live together in `src/tiny_rec/simulation/`. From the checkout, run the test suite or build the wheel and source distribution with uv.
+Run the tests and build the package with uv.
 
 ```sh
 uv run --locked pytest -q

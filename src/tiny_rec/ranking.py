@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import tempfile
 import threading
 from functools import lru_cache
@@ -300,118 +299,23 @@ def _train_record(ws, record):
     ws.learn("\n".join(lines))
 
 
-def _logged_slate_weight(ws, record):
-    audit = record["audit"]
-    prefix = _feature_lines(audit["candidates"], audit["shared"])
-    log_weight = 0.0
-    for pos, choice in enumerate(audit["slots"]):
-        # Estimate the target's probability conditional on each logged prefix.
-        last = f"ccb slot 'seed=eval-{pos} |"
-        conditional = dict(ws.predict("\n".join([*prefix, last]))[-1])
-        action = choice["action_index"]
-        log_weight += math.log(conditional[action]) - math.log(choice["probability"])
-        prefix.append(f"ccb slot {action} |")
-    return log_weight
-
-
-def validated_vw_update(records, model=None, seed=42, *, evaluation_after=None):
-    """Fit a separate CCB workspace; only release a statistically supported improvement.
-
-    Evaluation uses complete slates and self-normalized full-slate importance
-    weights. The result concerns this logged candidate generator and population.
-    """
-    rows = sorted(records, key=lambda x: x["decided_at"])
-    report = {
-        "method": "held-out full-slate SNIPS, paired actor bootstrap",
-        "rows": len(rows),
-    }
-    for row in rows:
-        slots = row["audit"]["slots"]
-        if len(slots) != len(row["rewards"]) or any(
-            r is not None and (not np.isfinite(r) or abs(r) > 1) for r in row["rewards"]
-        ):
-            raise ValueError(
-                "Expected one observed signed reward or null per displayed slot"
-            )
-    if len(rows) < 40:
-        return None, dict(report, status="insufficient_data")
-    boundary = rows[int(len(rows) * 0.70)]["decided_at"]
-    if evaluation_after is not None:
-        boundary = max(boundary, math.nextafter(evaluation_after, math.inf))
-    train = [
-        r
-        for r in rows
-        if r["decided_at"] < boundary
-        and r["matured_at"] < boundary
-        and any(v is not None for v in r["rewards"])
-    ]
-    test = [
-        r
-        for r in rows
-        if r["decided_at"] >= boundary
-        and r["rewards"]
-        and all(v is not None for v in r["rewards"])
-    ]
-    report.update(train=len(train), test=len(test))
-    actors = sorted({r["actor"] for r in test})
-    if len(train) < 20 or len(actors) < 10:
-        return None, dict(report, status="insufficient_data")
-    # Rebuild from the published prior on each corrected ledger. An old example
-    # can never be applied twice to the incumbent’s learned state.
-    challenger = _load(None)
-    incumbent = _load(model)
+def train_policy(records):
+    """Rebuild from corrected feedback, limiting how much any one actor contributes."""
+    counts = {}
+    retained = []
+    for record in reversed(records):
+        actor = record["actor"]
+        if counts.get(actor, 0) < 20:
+            retained.append(record)
+            counts[actor] = counts.get(actor, 0) + 1
+    if len(retained) < 20 or len(counts) < 10:
+        return None
+    if len({r for row in retained for r in row["rewards"] if r is not None}) < 2:
+        return None
+    workspace = _load(None)
     try:
-        # Limit the contribution of a single actor to the batch model.
-        counts = {}
-        retained = []
-        for r in reversed(train):
-            n = counts.get(r["actor"], 0)
-            if n < 20:
-                retained.append(r)
-                counts[r["actor"]] = n + 1
-        if len(counts) < 10:
-            return None, dict(report, status="insufficient_data")
-        for r in reversed(retained):
-            _train_record(challenger, r)
-        report["trained_slates"] = len(retained)
-        weights = np.array(
-            [
-                [_logged_slate_weight(ws, r) for ws in (incumbent, challenger)]
-                for r in test
-            ]
-        )
-        weights = np.exp(weights - weights.max(axis=0))
-        rewards = np.asarray([np.mean(r["rewards"]) for r in test])
-        actor_index = {name: i for i, name in enumerate(actors)}
-        groups = np.array([actor_index[r["actor"]] for r in test])
-        totals = np.zeros((len(actors), 2))
-        returns = np.zeros_like(totals)
-        np.add.at(totals, groups, weights)
-        np.add.at(returns, groups, weights * rewards[:, None])
-        ess = totals.sum(axis=0) ** 2 / (totals**2).sum(axis=0)
-        values = returns.sum(axis=0) / totals.sum(axis=0)
-        report.update(
-            effective_actors=ess.tolist(),
-            incumbent=float(values[0]),
-            candidate=float(values[1]),
-        )
-        if ess.min() < 8:
-            return None, dict(report, status="insufficient_support")
-        rng = np.random.default_rng(seed)
-        gains = []
-        for _ in range(500):
-            sample = rng.integers(0, len(actors), size=len(actors))
-            den = totals[sample].sum(axis=0)
-            if den.min() > 0:
-                gain = returns[sample].sum(axis=0) / den
-                gains.append(gain[1] - gain[0])
-        if not gains:
-            return None, dict(report, status="insufficient_support")
-        low, high = np.quantile(gains, [0.025, 0.975]).tolist()
-        report.update(gain_ci=[low, high])
-        if low <= 0.001:
-            return None, dict(report, status="keep_incumbent")
-        return _save(challenger), dict(report, status="promoted")
+        for record in reversed(retained):
+            _train_record(workspace, record)
+        return _save(workspace)
     finally:
-        challenger.finish()
-        incumbent.finish()
+        workspace.finish()

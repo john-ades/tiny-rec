@@ -9,15 +9,9 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 import numpy as np
-from sklearn.feature_extraction import DictVectorizer
-from sklearn.linear_model import LogisticRegression
-from sklearn.preprocessing import StandardScaler
 
 CUTOFF_SECONDS = 10
 FEATURE_SCHEMA = "visit-at-10s-v1"
-MIN_GAIN = 0.02
-MAX_CALIBRATION_ERROR = 0.10
-EPSILON = 1e-12
 
 
 def init_learning(conn):
@@ -343,13 +337,16 @@ def visits(conn, app, surface, policy_revision, as_of):
     return _data(conn, (app, surface, policy_revision), as_of)[0]
 
 
-def _fit(rows, regularization, only_rule=False):
-    inputs = [_inputs(r, only_rule) for r in rows]
+def _fit(rows):
+    from sklearn.feature_extraction import DictVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
+
     vectorizer = DictVectorizer(sparse=True)
-    matrix = vectorizer.fit_transform(inputs)
+    matrix = vectorizer.fit_transform(r["features"] for r in rows)
     scaler = StandardScaler(with_mean=False)
     matrix = scaler.fit_transform(matrix)
-    model = LogisticRegression(C=regularization, solver="lbfgs", max_iter=300)
+    model = LogisticRegression(C=1.0, solver="lbfgs", max_iter=300)
     # Cap each actor's combined training influence at the median actor volume.
     # A heavy visitor can still supply distinct contexts and outcomes.
     _, groups, counts = np.unique(
@@ -363,20 +360,13 @@ def _fit(rows, regularization, only_rule=False):
             zip(vectorizer.feature_names_, (model.coef_[0] / scaler.scale_).tolist())
         ),
         "intercept": float(model.intercept_[0]),
-        "C": regularization,
-        "rule": only_rule,
+        "C": model.C,
     }
-
-
-def _inputs(row, only_rule):
-    if only_rule:
-        return {"fixed": row["fixed_contribution"]}
-    return row["features"]
 
 
 def _terms(model, row):
     terms = {}
-    for k, v in _inputs(row, model["rule"]).items():
+    for k, v in row["features"].items():
         if isinstance(v, str):
             terms[f"{k}={v}"] = model["coef"].get(f"{k}={v}", 0.0)
         else:
@@ -387,59 +377,6 @@ def _terms(model, row):
 def _predict(model, row):
     total = model["intercept"] + sum(_terms(model, row).values())
     return 1.0 / (1.0 + math.exp(-max(-40.0, min(40.0, total))))
-
-
-def _loss(labels, prob):
-    p = np.clip(prob, EPSILON, 1 - EPSILON)
-    return -np.where(labels, np.log(p), np.log1p(-p))
-
-
-def _select(train_rows, tune_rows, rule=False):
-    labels = np.array([r["label"] for r in tune_rows])
-    candidates = [_fit(train_rows, c, rule) for c in (0.1, 1.0, 10.0)]
-    return min(
-        candidates,
-        key=lambda m: _loss(labels, [_predict(m, r) for r in tune_rows]).mean(),
-    )
-
-
-def _calibration(labels, ps):
-    bins = []
-    for i in range(10):
-        selected = (ps >= i / 10) & (ps < (i + 1) / 10 if i < 9 else ps <= 1)
-        if np.any(selected):
-            bins.append(
-                {
-                    "n": int(selected.sum()),
-                    "predicted": float(ps[selected].mean()),
-                    "observed": float(labels[selected].mean()),
-                }
-            )
-    error = sum(b["n"] * abs(b["predicted"] - b["observed"]) for b in bins) / len(
-        labels
-    )
-    return bins, error
-
-
-def _intervals(losses, actors, seed):
-    """Paired visit-average gain with actor clusters sampled intact."""
-    names = sorted(set(actors))
-    offset = {name: i for i, name in enumerate(names)}
-    groups = np.array([offset[name] for name in actors])
-    n_each = np.bincount(groups)
-    rng = np.random.default_rng(seed)
-    sums = {
-        k: np.bincount(groups, weights=v - losses["model"])
-        for k, v in losses.items()
-        if k != "model"
-    }
-    draws = defaultdict(list)
-    for _ in range(500):
-        sample = rng.integers(0, len(names), len(names))
-        size = n_each[sample].sum()
-        for k, gain in sums.items():
-            draws[k].append(gain[sample].sum() / size)
-    return {k: np.quantile(v, [0.025, 0.975]).tolist() for k, v in draws.items()}
 
 
 def _active_version(conn, scope):
@@ -469,154 +406,43 @@ def _artifact(conn, scope, version):
     return json.loads(row[0])
 
 
-def _summary(rows):
-    return {
-        "n": len(rows),
-        "positive": sum(r["label"] for r in rows),
-        "users": len({r["actor"] for r in rows}),
-    }
+def train(conn, app, surface, policy_revision, as_of):
+    """Fit a candidate on covered, mature visits. Serving changes only on promotion."""
+    scope = (app, surface, policy_revision)
+    rows, counts = _data(conn, scope, as_of)
+    total = len(rows)
+    positive = sum(r["label"] for r in rows)
+    users = len({r["actor"] for r in rows})
+    counts.update(total=total, positive=positive, users=users)
+    info = {"scope": scope, "as_of": as_of, "counts": counts, "version": None}
+    if total < 30 or users < 8 or min(positive, total - positive) < 5:
+        return dict(info, status="insufficient")
 
-
-def train(conn, app, surface, policy_revision, as_of, *, seed=42):
-    scope = app, surface, policy_revision
-    samples, counts = _data(conn, scope, as_of)
-    total = len(samples)
-    counts.update(total=total, train=0, tune=0, test=0)
-    report = {
-        "status": "insufficient",
-        "version": None,
-        "as_of": as_of,
-        "scope": list(scope),
-        "counts": counts,
-        "metrics": {},
-        "reasons": [],
-    }
-    if total < 3:
-        report["reasons"].append("too_few_mature_visits")
-        return report
-    last = conn.execute(
-        """SELECT MAX(as_of) FROM scorers WHERE app=? AND surface=?
-                           AND policy_revision=?""",
-        scope,
-    ).fetchone()[0]
-    tune_start = samples[int(total * 0.60)]["cutoff"]
-    test_start = samples[int(total * 0.80)]["cutoff"]
-    if last is not None:
-        test_start = max(test_start, last + 0.000001)
-    testing = [s for s in samples if s["cutoff"] >= test_start]
-    if last is not None and not testing:
-        report.update(status="no_new_data", reasons=["fresh_test_window_required"])
-        return report
-    # Reconstruct the actual earlier ledgers. A delayed receipt or later correction
-    # can revise a label but cannot change what the simulated trainer knew.
-    training = _data(conn, scope, math.nextafter(tune_start, -math.inf))[0]
-    tuning = [
-        s
-        for s in _data(conn, scope, math.nextafter(test_start, -math.inf))[0]
-        if s["cutoff"] >= tune_start
-    ]
-    counts.update(train=len(training), tune=len(tuning), test=len(testing))
-    report["periods"] = {
-        "tune_start": tune_start,
-        "test_start": test_start,
-        "split_summary": {
-            k: _summary(rows)
-            for k, rows in (("train", training), ("tune", tuning), ("test", testing))
-        },
-    }
-    for name, rows, min_rows, min_users, min_class in (
-        ("train", training, 30, 8, 5),
-        ("tune", tuning, 20, 6, 2),
-        ("test", testing, 20, 6, 2),
-    ):
-        group = _summary(rows)
-        if (
-            len(rows) < min_rows
-            or group["users"] < min_users
-            or min(group["positive"], len(rows) - group["positive"]) < min_class
-        ):
-            report["reasons"].append(f"insufficient_{name}_support")
-    if report["reasons"]:
-        return report
-
-    model = _select(training, tuning)
-    fixed = _select(training, tuning, rule=True)
-    base_rate = float(np.mean([s["label"] for s in training]))
-    labels = np.array([s["label"] for s in testing])
-    probabilities = {
-        "model": np.array([_predict(model, s) for s in testing]),
-        "base_rate": np.full(len(testing), base_rate),
-        "fixed": np.array([_predict(fixed, s) for s in testing]),
-    }
-    incumbent_version = _active_version(conn, scope)
-    incumbent = _artifact(conn, scope, incumbent_version)
-    if incumbent:
-        probabilities["incumbent"] = np.array(
-            [_predict(incumbent["model"], s) for s in testing]
-        )
-    losses = {k: _loss(labels, p) for k, p in probabilities.items()}
-    scores = {k: float(v.mean()) for k, v in losses.items()}
-    relative = {
-        k: (v - scores["model"]) / max(EPSILON, v)
-        for k, v in scores.items()
-        if k != "model"
-    }
-    intervals = _intervals(losses, [s["actor"] for s in testing], seed)
-    bins, ece = _calibration(labels, probabilities["model"])
-    report["metrics"] = {
-        "log_loss": scores,
-        "relative_gain": relative,
-        "gain_ci95": intervals,
-        "calibration": bins,
-        "calibration_error": ece,
-        "base_rate": base_rate,
-        "test_actors": report["periods"]["split_summary"]["test"]["users"],
-        "C": model["C"],
-    }
-    for reference, gain in relative.items():
-        if gain < MIN_GAIN or intervals[reference][0] <= 0:
-            report["reasons"].append(f"no_clear_gain_over_{reference}")
-    if ece > MAX_CALIBRATION_ERROR:
-        report["reasons"].append("calibration_error_above_gate")
-    report["status"] = "rejected" if report["reasons"] else "eligible"
-    report["gate"] = {
-        "min_relative_log_loss_gain": MIN_GAIN,
-        "min_lower_95_percent_gain": 0.0,
-        "max_expected_calibration_error": MAX_CALIBRATION_ERROR,
-    }
-    report["feature_schema"] = FEATURE_SCHEMA
-    report["estimator"] = {
-        "family": "L2 logistic regression",
-        "C": model["C"],
-        "intercept": model["intercept"],
-        "coefficients": model["coef"],
-    }
     artifact = {
         "feature_schema": FEATURE_SCHEMA,
-        "model": model,
-        "base_rate": base_rate,
-        "fixed_calibrator": fixed,
+        "model": _fit(rows),
+        "base_rate": positive / total,
         "cutoff_seconds": CUTOFF_SECONDS,
     }
-    row = conn.execute(
+    version = conn.execute(
         """SELECT COALESCE(MAX(version),0)+1 FROM scorers
-                          WHERE app=? AND surface=? AND policy_revision=?""",
+           WHERE app=? AND surface=? AND policy_revision=?""",
         scope,
-    ).fetchone()
-    report["version"] = row[0]
+    ).fetchone()[0]
+    info.update(version=version, status="trained")
     conn.execute(
         "INSERT INTO scorers VALUES (?,?,?,?,?,?,?,?,?)",
         (
             *scope,
-            row[0],
+            version,
             as_of,
-            report["status"],
+            "trained",
             json.dumps(artifact),
-            json.dumps(report),
-            incumbent_version,
+            json.dumps(info),
+            _active_version(conn, scope),
         ),
     )
-    return report
+    return info
 
 
 def _activate(conn, scope, version):
@@ -635,13 +461,13 @@ def promote(conn, app, surface, policy_revision, version):
                           AND policy_revision=? AND version=?""",
         (*scope, version),
     ).fetchone()
-    if not row or row[0] != "eligible":
-        raise ValueError("Candidate has not passed the release gates")
+    if not row or row[0] not in ("trained", "eligible"):
+        raise ValueError("Unknown or unavailable scorer version")
     active = _active_version(conn, scope)
     if active == version:
         return version
     if active != row[1]:
-        raise ValueError("Candidate was evaluated against a different incumbent")
+        raise ValueError("Active scorer changed since training")
     return _activate(conn, scope, version)
 
 

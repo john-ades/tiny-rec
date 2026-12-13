@@ -117,19 +117,14 @@ def main():
     if not feed["items"]:
         raise SystemExit("The example expected an eligible article.")
 
-    # The demo displays the first card and simulates the reader opening it.
+    # Only the first card was displayed.
     item = feed["items"][0]
     document_id = item["document_id"]
     print("Displayed:", titles[document_id])
     impression = item["impression_token"]
     feedback = send(
         feed["policy_revision"],
-        [
-            event("$visible", document_id, impression_token=impression),
-            event(
-                "opened", document_id, impression_token=impression, visit_id=uuid4().hex
-            ),
-        ],
+        [event("$visible", document_id, impression_token=impression)],
     )
     print("Feedback:", ", ".join(row["status"] for row in feedback["results"]))
 

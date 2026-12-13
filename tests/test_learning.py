@@ -2,7 +2,6 @@ import json
 import math
 import sqlite3
 
-import numpy as np
 import pytest
 
 from tiny_rec import learning
@@ -148,82 +147,23 @@ def test_one_confirmed_occurrence_one_visit(db):
     assert [v["label"] for v in learning.visits(db, *SCOPE, 200)] == [0, 0]
 
 
-def populate(db, world, total=1000):
-    rng = np.random.default_rng(842)
-    db.execute("INSERT INTO coverage VALUES ('reader','home',0,1000000)")
-    for i in range(total):
-        actor = "user:" + str(i % 50)
-        doc = str(i)
-        visit = "v" + str(i)
-        # The fixed rule gives identical weight to two different kinds of evidence.
-        progress, detail = rng.random(2)
-        kwargs = {"actor": actor, "doc": doc}
-        t = i * 200
-        record(db, t, doc + "o", "open", visit, **kwargs)
-        record(db, t + 1, doc + "p", "progress", visit, value=progress, **kwargs)
-        record(db, t + 2, doc + "d", "detail", visit, value=detail, **kwargs)
-        probability = (
-            1 / (1 + np.exp(-10 * (progress - detail))) if world == "signal" else 0.5
-        )
-        if rng.random() < probability:
-            record(
-                db,
-                t + 30,
-                doc + "s",
-                "save",
-                visit,
-                value=True,
-                state_revision=1,
-                **kwargs,
-            )
-
-
-@pytest.mark.parametrize(
-    "world,expected", [("signal", "eligible"), ("noise", "rejected")]
-)
-def test_validation_and_activation(db, world, expected):
-    populate(db, world)
-    report = learning.train(db, *SCOPE, 300000)
-    assert report["status"] == expected
-    assert report["counts"]["total"] == 1000
-    assert report["metrics"]["test_actors"] == 50
-    assert (
-        sum(b["n"] for b in report["metrics"]["calibration"])
-        == report["counts"]["test"]
-    )
-    assert learning.versions(db, *SCOPE)["active"] == 0
-    if expected == "eligible":
-        assert min(report["metrics"]["relative_gain"].values()) >= 0.02
-        assert learning.promote(db, *SCOPE, report["version"]) == 1
-        prediction = learning.score_visit(db, *SCOPE, "user:0", "0", "v0", 110)
-        assert prediction["version"] == 1 and 0 < prediction["probability"] < 1
-        logit = prediction["intercept"] + sum(prediction["log_odds_terms"].values())
-        assert prediction["probability"] == pytest.approx(1 / (1 + math.exp(-logit)))
-        # Fixed estimates tie on these visits. The learned scorer recovers the
-        # known direction of each signal while holding context and length fixed.
-        for tag, progress, detail in (("high", 0.9, 0.1), ("low", 0.1, 0.9)):
-            record(db, 310000, tag + "o", "open", doc=tag)
-            record(db, 310002, tag + "p", "progress", doc=tag, value=progress)
-            record(db, 310003, tag + "d", "detail", doc=tag, value=detail)
-        high, low = [
-            learning.score_visit(db, *SCOPE, "user:reader", tag, "v", 310010)
-            for tag in ("high", "low")
-        ]
-        assert high["fixed_contribution"] == pytest.approx(low["fixed_contribution"])
-        assert high["probability"] > low["probability"]
-        assert high["contribution"] > low["contribution"]
-        assert learning.rollback(db, *SCOPE) == 0
-    else:
-        with pytest.raises(ValueError):
-            learning.promote(db, *SCOPE, report["version"])
-    assert learning.train(db, *SCOPE, 300001)["status"] == "no_new_data"
-
-
-def test_sparse_data_cannot_promote(db):
-    populate(db, "signal", total=9)
-    report = learning.train(db, *SCOPE, 300000)
-    assert report["status"] == "insufficient" and report["version"] is None
-    assert learning.versions(db, *SCOPE) == {"active": 0, "versions": []}
+def test_train_promote_and_rollback(db):
+    db.execute("INSERT INTO coverage VALUES ('reader','home',0,500)")
+    assert learning.train(db, *SCOPE, 250)["version"] is None
+    for i in range(30):
+        actor = f"user:{i}"
+        record(db, 10, f"o{i}", "open", actor=actor)
+        if i % 2:
+            record(db, 30, f"s{i}", "save", actor=actor, value=True, state_revision=1)
+    version = learning.train(db, *SCOPE, 250)["version"]
+    assert version == 1 and learning.versions(db, *SCOPE)["active"] == 0
+    assert learning.promote(db, *SCOPE, version) == 1
+    pred = learning.score_visit(db, *SCOPE, "user:0", "article", "v", 250)
+    logit = pred["intercept"] + sum(pred["log_odds_terms"].values())
+    assert pred["probability"] == pytest.approx(1 / (1 + math.exp(-logit)))
+    assert learning.rollback(db, *SCOPE) == 0
+    with pytest.raises(ValueError):
+        learning.promote(db, *SCOPE, 99)
 
 
 def test_new_policy_organic_undo_applies_to_retained_target(db):

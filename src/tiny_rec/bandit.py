@@ -2,42 +2,20 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from bisect import bisect_right
 from collections import defaultdict
-from contextlib import contextmanager
 
 from . import learning, ranking
 from .store import packed
 
 
-@contextmanager
-def _transaction(conn, *, write):
-    # Commands may already be composing a transaction with a coverage update.
-    if conn.in_transaction:
-        conn.execute("SAVEPOINT bandit_update")
-        try:
-            yield
-        except BaseException:
-            conn.execute("ROLLBACK TO bandit_update")
-            raise
-        finally:
-            conn.execute("RELEASE bandit_update")
-    else:
-        with conn:
-            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
-            yield
-
-
 def _active(conn, scope):
     row = conn.execute(
-        """SELECT v.version,v.model,v.diagnostics FROM vw_active a JOIN vw_versions v
-           USING(app,surface,policy_revision,version)
-           WHERE a.app=? AND a.surface=? AND a.policy_revision=?""",
+        "SELECT version FROM vw_active WHERE app=? AND surface=? AND policy_revision=?",
         scope,
     ).fetchone()
-    return row if row else (0, None, "{}")
+    return row[0] if row else 0
 
 
 def _same_target(action, mapping, target, spec):
@@ -92,8 +70,8 @@ def _rewards(conn, scope, as_of):
             if (s, rev) == (surface, revision):
                 token = body["impression_token"]
                 previous = seen.get(token)
-                if previous is None or occurred < previous[0]:
-                    seen[token] = (occurred, received)
+                if previous is None or occurred < previous:
+                    seen[token] = occurred
             continue
         mapping = policies[s, rev]["actions"].get(action)
         if not _same_target(action, mapping, target, spec):
@@ -110,29 +88,27 @@ def _rewards(conn, scope, as_of):
     ranges = learning._coverage(conn, app, surface)
     starts = [lo for lo, _ in ranges]
     decisions = conn.execute(
-        """SELECT request_id,created,actor,response,audit FROM decisions
+        """SELECT created,actor,response,audit FROM decisions
            WHERE app=? AND surface=? AND policy_revision=? AND created<=?
            ORDER BY created,request_id""",
         (*scope, as_of),
     )
     records = []
-    for request_id, created, actor, response_json, audit_json in decisions:
+    for created, actor, response_json, audit_json in decisions:
         counts["decisions"] += 1
         response, audit = json.loads(response_json), json.loads(audit_json)
         rewards = []
-        known_at = created
         for item, choice in zip(response["items"], audit["slots"], strict=True):
             if item["document_id"] != choice["document_id"]:
                 raise ValueError(
                     "Stored VW choices disagree with the recorded decision"
                 )
             token = item["impression_token"]
-            exposure = seen.get(token)
-            if exposure is None or exposure[0] < created:
+            start = seen.get(token)
+            if start is None or start < created:
                 counts["unseen"] += 1
                 rewards.append(None)
                 continue
-            start, visible_received = exposure
             horizon = start + objective["window_seconds"]
             i = bisect_right(starts, start) - 1
             if horizon > as_of:
@@ -151,124 +127,83 @@ def _rewards(conn, scope, as_of):
                 rewards.append(None)
                 continue
             rewards.append(label * spec["weight"])
-            known_at = max(
-                known_at,
-                horizon,
-                visible_received,
-                max((f.received for f in facts if f.occurred <= horizon), default=0),
-            )
             counts["observed"] += 1
             counts["positive_labels"] += label
         if any(r is not None for r in rewards):
-            records.append(
-                {
-                    "actor": actor,
-                    "request_id": request_id,
-                    "decided_at": created,
-                    "matured_at": known_at,
-                    "audit": audit,
-                    "rewards": rewards,
-                }
-            )
+            records.append({"actor": actor, "audit": audit, "rewards": rewards})
     return records, counts
 
 
-def _last_review(conn, scope):
-    return tuple(
-        conn.execute(
-            """SELECT MAX(version),MAX(created) FROM vw_versions
-                                WHERE app=? AND surface=? AND policy_revision=?""",
-            scope,
-        ).fetchone()
-    )
-
-
-def update(conn, app, surface, revision, as_of, seed=42):
-    """Train on a consistent snapshot, then compare and swap the serving pointer."""
+def train(conn, app, surface, revision, as_of):
+    """Store a candidate learned from observed, attributable feedback."""
     scope = (app, surface, revision)
-    with _transaction(conn, write=False):
-        active, incumbent, _ = _active(conn, scope)
-        latest_version, previous_review = _last_review(conn, scope)
-        info = {
-            "active": active,
-            "version": None,
-            "as_of": as_of,
-            "parent_version": active,
-        }
-        if previous_review is not None and as_of <= previous_review:
-            return dict(info, status="no_new_data")
-        records, counts = _rewards(conn, scope, as_of)
-
-    if previous_review is not None and not any(
-        r["decided_at"] > previous_review for r in records
-    ):
-        return dict(info, counts=counts, status="no_new_data")
-    model, diagnostics = ranking.validated_vw_update(
-        records, model=incumbent, seed=seed, evaluation_after=previous_review
+    records, counts = _rewards(conn, scope, as_of)
+    model = ranking.train_policy(records)
+    info = {"scope": scope, "as_of": as_of, "counts": counts, "version": None}
+    if model is None:
+        return dict(info, status="insufficient_data")
+    version = conn.execute(
+        """SELECT COALESCE(MAX(version),0)+1 FROM vw_versions
+           WHERE app=? AND surface=? AND policy_revision=?""",
+        scope,
+    ).fetchone()[0]
+    info.update(status="trained", version=version, parent_version=_active(conn, scope))
+    conn.execute(
+        "INSERT INTO vw_versions VALUES (?,?,?,?,?,?,?)",
+        (*scope, version, model, packed(info), as_of),
     )
-    result = {**info, **diagnostics, "counts": counts}
-    if diagnostics["status"] == "insufficient_data":
-        return result
-    with _transaction(conn, write=True):
-        current = _active(conn, scope)[0]
-        if current != active or _last_review(conn, scope) != (
-            latest_version,
-            previous_review,
-        ):
-            return dict(result, status="superseded", active=current)
-        version = (latest_version or 0) + 1
-        result.update(version=version)
-        if model:
-            result.update(
-                active=version, model_sha256=hashlib.sha256(model).hexdigest()
-            )
-        conn.execute(
-            "INSERT INTO vw_versions VALUES (?,?,?,?,?,?,?)",
-            (*scope, version, model, packed(result), as_of),
-        )
-        if model:
-            conn.execute(
-                "INSERT OR REPLACE INTO vw_active VALUES (?,?,?,?)", (*scope, version)
-            )
-    return result
+    return info
 
 
 def versions(conn, app, surface, revision):
-    scope = app, surface, revision
+    scope = (app, surface, revision)
     rows = conn.execute(
-        """SELECT diagnostics FROM vw_versions WHERE app=? AND surface=?
-                           AND policy_revision=? ORDER BY version""",
+        """SELECT diagnostics FROM vw_versions WHERE app=? AND surface=? AND policy_revision=?
+           AND model IS NOT NULL ORDER BY version""",
         scope,
     )
     return {
-        "active": _active(conn, scope)[0],
+        "active": _active(conn, scope),
         "versions": [json.loads(r[0]) for r in rows],
     }
 
 
-def status(conn, app, surface, revision):
-    history = versions(conn, app, surface, revision)
-    return {
-        "active": history["active"],
-        "latest": history["versions"][-1] if history["versions"] else None,
-    }
+def _parent(conn, scope, version):
+    row = conn.execute(
+        """SELECT diagnostics FROM vw_versions WHERE app=? AND surface=? AND policy_revision=?
+           AND version=? AND model IS NOT NULL""",
+        (*scope, version),
+    ).fetchone()
+    if not row:
+        raise ValueError("Unknown or unavailable VW version")
+    return json.loads(row[0])["parent_version"]
+
+
+def _activate(conn, scope, version):
+    if version:
+        conn.execute(
+            "INSERT OR REPLACE INTO vw_active VALUES (?,?,?,?)", (*scope, version)
+        )
+    else:
+        conn.execute(
+            "DELETE FROM vw_active WHERE app=? AND surface=? AND policy_revision=?",
+            scope,
+        )
+    return version
+
+
+def promote(conn, app, surface, revision, version):
+    scope = (app, surface, revision)
+    parent = _parent(conn, scope, version)
+    active = _active(conn, scope)
+    if active == version:
+        return active
+    if active != parent:
+        raise ValueError("Active VW model changed since training")
+    return _activate(conn, scope, version)
 
 
 def rollback(conn, app, surface, revision):
-    scope = app, surface, revision
-    with _transaction(conn, write=True):
-        active, _, details = _active(conn, scope)
-        if not active:
-            return 0
-        parent = json.loads(details)["parent_version"]
-        if parent:
-            conn.execute(
-                "UPDATE vw_active SET version=? WHERE app=? AND surface=? AND policy_revision=?",
-                (parent, *scope),
-            )
-        else:
-            conn.execute(
-                "DELETE FROM vw_active WHERE app=? AND surface=? AND policy_revision=?",
-                scope,
-            )
-        return parent
+    scope = (app, surface, revision)
+    active = _active(conn, scope)
+    return _activate(conn, scope, _parent(conn, scope, active)) if active else 0
