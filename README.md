@@ -22,6 +22,33 @@ Saved   Photographing the night sky
 Next    Choosing a lens for portrait photography
 ```
 
+## Simulations
+
+Start ten small apps from a source checkout with one command.
+
+```sh
+uv run --locked python -m simulations
+```
+
+Open [Simulations](http://127.0.0.1:8765/), choose an app, and create a local account with a made-up name and password. Each app has its own accounts. Pick a few favorites to seed **For you**.
+
+| App | Pick an interest | Search for | Rate an item |
+| --- | --- | --- | --- |
+| [Recipes](http://127.0.0.1:8765/#/recipes) | Italian | `chicken` | 1–5 stars |
+| [Restaurants](http://127.0.0.1:8765/#/restaurants) | Mexican | `San Luis Potosí` | 0–2 overall |
+| [Dev guides](http://127.0.0.1:8765/#/guides) | Version control | `git` | Not useful / Helpful |
+| [Music](http://127.0.0.1:8765/#/music) | Jazz | `Miles` | Skip / Like |
+| [Classic cars](http://127.0.0.1:8765/#/cars) | Japan | `Toyota` | Pass / Shortlist |
+| [Art gallery](http://127.0.0.1:8765/#/art) | Painting | `oil` | Less like this / Favorite |
+| [Boutique](http://127.0.0.1:8765/#/boutique) | Kitchen | `mug` | Pass / Want this |
+| [Careers](http://127.0.0.1:8765/#/careers) | Computing | `software` | Not for me / Interested |
+| [Web archive](http://127.0.0.1:8765/#/web) | Office | `office` | Skip / Useful |
+| [Gift shop](http://127.0.0.1:8765/#/retail) | Decor | `heart` | Pass / Want this |
+
+Open an item to see the personalization score it had when recommended. Spend time on the page or rate it, then search again. **Activity** lets you revisit ratings. Change **Preferences** in the account menu to see what shifts for the same search.
+
+For local research, add `--movielens` for films with half-star ratings. A separate news importer accepts licensed EB-NeRD files. See [setup, sources and scoring](simulations/README.md) for both options, the sampled catalogs, and which histories are synthetic. The first launch downloads source data. Keep the cache and account database under `.tiny-rec/simulations/` private.
+
 ## Use it in your app
 
 1. [Start the server and define your actions](docs/api.md). Compute vectors in your app and publish items with `PUT /v1/documents/{id}`.
@@ -57,4 +84,4 @@ uv run --locked --group eval python -m evals hybrid --gates evals/hybrid-gates.j
 
 Use fresh output paths. The [checks](docs/evaluation.md) compare relevant, missing and mismatched interests and measure how well a shortlist preserves exhaustive results. To tell whether recommendations cause more saves, run a [controlled comparison](docs/evaluation.md#measure-incremental-outcomes).
 
-For development, run `uv run --locked --group eval pytest -q`, `uvx ruff check src evals examples tests`, `uvx ty check src evals examples tests`, and `uv build`.
+For development, run `uv run --locked --group eval pytest -q`, `uvx ruff check src evals examples simulations tests`, `uvx ty check src evals examples simulations tests`, and `uv build`.

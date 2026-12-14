@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Simulations · Tiny Rec</title>
+    <link rel="icon" href="/mark.svg" />
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <header>
+      <nav>
+        <a class="brand" href="#/"><img src="/mark.svg" width="34" height="34" alt="" />Tiny Rec</a>
+        <span id="crumb"></span>
+        <button id="help" aria-haspopup="dialog"><span class="question">?</span> How it works</button>
+        <div id="account"></div>
+      </nav>
+    </header>
+    <main tabindex="-1"><noscript>Enable JavaScript to use these simulations.</noscript></main>
+    <div id="notice" role="alert"></div>
+    <dialog id="about" aria-labelledby="about-title">
+      <form method="dialog"><button aria-label="Close">×</button></form>
+      <h2 id="about-title">How it works</h2>
+      <p>
+        Create a local account in any app. Pick a few favorites to shape your first recommendations. Each
+        app keeps a separate profile.
+      </p>
+      <p>
+        Opening an item and spending time on it give Tiny Rec short-term clues. A rating takes priority
+        until you change or clear it. Search narrows the catalog first, then Tiny Rec orders the matches
+        for you.
+      </p>
+      <p>
+        The match score runs from −100 to +100. Positive scores suggest a fit, zero means no net signal,
+        and negative scores suggest a mismatch. It’s a snapshot from the moment the item was recommended.
+        Some picks help you explore.
+      </p>
+      <h3>Inside the simulations</h3>
+      <p>
+        <a href="https://dummyjson.com/docs/recipes" target="_blank" rel="noreferrer">DummyJSON</a>
+        supplies recipes, photos and aggregate reviews. We added fictional tasters with sample ratings.
+      </p>
+      <p>
+        <a
+          href="https://archive.ics.uci.edu/dataset/232/restaurant%2Bconsumer%2Bdata"
+          target="_blank"
+          rel="noreferrer"
+          >UCI Restaurant &amp; Consumer data</a
+        >
+        includes historical customer ratings. Locations and hours may be outdated. Storefronts are
+        illustrations.
+      </p>
+      <p>
+        Dev guides, classic cars, art, careers and the boutique use fictional sample profiles. Chinook
+        purchases are simulated. Visit and order histories in the web archive and gift shop come from
+        UCI.
+      </p>
+      <p>
+        MovieLens and EB-NeRD are optional research collections. Imported histories never count as
+        responses to your recommendations.
+      </p>
+    </dialog>
+  </body>
+</html>
