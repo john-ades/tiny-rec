@@ -10,13 +10,12 @@ from tiny_rec.engine import profile
 from tiny_rec.store import connect
 
 
-class Encoder:
-    space_id = "test-space"
-
-    def encode(self, texts):
-        if any(t == "FAIL" for t in texts):
-            raise RuntimeError("injected encoder failure")
-        return np.stack([np.eye(1, 384, k=len(t) % 10)[0] for t in texts])
+def part(text):
+    return {
+        "name": "title",
+        "space_id": "test-space",
+        "vector": np.eye(1, 384, k=len(text) % 10)[0].tolist(),
+    }
 
 
 @pytest.fixture
@@ -35,7 +34,7 @@ def api(tmp_path):
     }
     path = tmp_path / "rec.sqlite"
     c = TestClient(
-        create_app(path, creds, lambda: now[0], Encoder()),
+        create_app(path, creds, lambda: now[0]),
         headers={"Authorization": "Bearer A"},
     )
     policy = {
@@ -64,7 +63,7 @@ def api(tmp_path):
                     "/v1/documents/" + doc,
                     json={
                         "revision": 1,
-                        "parts": [{"name": "title", "text": doc}],
+                        "parts": [part(doc)],
                         "visibility": visibility,
                     },
                     headers=headers,
@@ -209,7 +208,7 @@ def test_atomic_publication_and_withdrawal(api):
         "parts": [{"name": "p", "text": "FAIL"}],
         "visibility": "public",
     }
-    assert c.put("/v1/documents/apple", json=bad).status_code == 503
+    assert c.put("/v1/documents/apple", json=bad).json()["code"] == "vectors_required"
     assert (
         c.put(
             "/v1/documents/apple",
@@ -285,7 +284,7 @@ def test_onboarding_uses_public_sources_outside_feed_scope(api):
     rev2 = {
         "revision": 2,
         "visibility": "restricted",
-        "parts": [{"name": "title", "text": "cider"}],
+        "parts": [part("cider")],
     }
     c.put("/v1/documents/mint", json=rev2)
     c.post("/v1/recommend", json={**request, "request_id": "r2"})
@@ -300,7 +299,7 @@ def test_onboarding_uses_public_sources_outside_feed_scope(api):
     # Once the seed becomes restricted it no longer contributes outside authorization.
     c.put(
         "/v1/documents/apple",
-        json={**rev2, "parts": [{"name": "title", "text": "apple"}]},
+        json={**rev2, "parts": [part("apple")]},
     )
     c.post("/v1/recommend", json={**request, "request_id": "r3"})
     with closing(connect(path)) as db:
@@ -310,3 +309,94 @@ def test_onboarding_uses_public_sources_outside_feed_scope(api):
             ]
         )
     assert max(d["prior"] for d in audit["candidates"]) <= 0.18 + 1e-8
+
+
+def test_earlier_than_decision_does_not_erase_real_display(api):
+    c, _, now, _, req, env, event = api
+    item = next(
+        i
+        for i in c.post("/v1/recommend", json=req).json()["items"]
+        if i["document_id"] == "apple"
+    )
+    now[0] -= 10
+    bad = event("before", "$visible", impression_token=item["impression_token"])
+    now[0] += 11
+    real = event("after", "$visible", impression_token=item["impression_token"])
+    rows = c.post("/v1/events", json={**env, "events": [bad, real]}).json()["results"]
+    assert [r["status"] for r in rows] == ["rejected", "accepted"]
+    assert rows[0]["code"] == "invalid_attribution"
+
+
+def test_event_time_is_validated_before_any_writes(api):
+    c, _, _, _, _, env, event = api
+    valid = event("a", "open")
+    bad = event("b", "open")
+    for value in ("garbage", "2026-01-01T01:00:00", "2026-02-30T00:00:00Z"):
+        bad["occurred_at"] = value
+        assert (
+            c.post("/v1/events", json={**env, "events": [valid, bad]}).status_code
+            == 400
+        )
+    valid["occurred_at"] = valid["occurred_at"].replace("+00:00", "z")
+    assert (
+        c.post("/v1/events", json={**env, "events": [valid]}).json()["results"][0][
+            "status"
+        ]
+        == "accepted"
+    )
+
+
+def test_feed_contract_defaults():
+    from dataclasses import asdict
+
+    from tiny_rec.api import CONTRACT
+    from tiny_rec.feed import Settings
+
+    fields = CONTRACT["components"]["schemas"]["PolicyWrite"]["properties"]["feed"][
+        "properties"
+    ]
+    assert asdict(Settings()) == {k: v.get("default") for k, v in fields.items()}
+
+
+def test_catalog_keeps_only_serving_inputs_and_replays_after_restart(api):
+    import json
+    from contextlib import closing
+
+    c, path, _, _, req, _, _ = api
+    doc = {
+        "revision": 1,
+        "visibility": "public",
+        "metadata": {"cluster": "demo"},
+        "parts": [
+            part("Keep this in the host app"),
+            {"name": "v", "vector": [1.0] * 384, "space_id": "test-space"},
+        ],
+    }
+    url = "/v1/documents/mixed"
+    assert c.put(url, json=doc).status_code == 200
+    assert c.put(url, json=doc).status_code == 200
+    assert c.put(url, json={**doc, "parts": doc["parts"][:1]}).status_code == 409
+    with closing(connect(path)) as db:
+        raw, size = db.execute(
+            "SELECT body,length(vectors) FROM documents WHERE id='mixed'"
+        ).fetchone()
+        assert json.loads(raw) == {
+            "visibility": "public",
+            "metadata": {"cluster": "demo"},
+        }
+        assert size == 2 * 384 * 4
+    feed = c.post("/v1/recommend", json=req).json()
+    assert "mixed" in [i["document_id"] for i in feed["items"]]
+    with TestClient(
+        create_app(
+            path,
+            {"A": {"app": "one", "scopes": ["recommend"]}},
+            lambda: 1700000101.0,
+        )
+    ) as client:
+        assert (
+            client.post(
+                "/v1/recommend", headers={"Authorization": "Bearer A"}, json=req
+            ).json()
+            == feed
+        )

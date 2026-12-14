@@ -1,0 +1,7 @@
+{
+  "methods.full.personalization_gain.mean": {"min": 0.01},
+  "methods.full.gain_over_shuffled.mean": {"min": 0.01},
+  "methods.full.hit.mean": {"min": 1},
+  "methods.full.attainable_fill.mean": {"min": 1},
+  "methods.full.cluster_coverage.mean": {"min": 1}
+}

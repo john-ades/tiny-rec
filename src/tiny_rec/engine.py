@@ -2,12 +2,15 @@
 
 import json
 import secrets
+import time
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from datetime import datetime
 from threading import RLock
 
 import numpy as np
 
-from . import learning, ranking
+from . import feed, learning, ranking, retrieval, vectors
 from .store import digest, packed
 
 EVIDENCE_WINDOW = 24 * 3600
@@ -69,6 +72,23 @@ def write_policy(db, app, surface, body):
         raise Failure(
             400, "boost_budget", "The sum of context boosts must be at most one."
         )
+    if "experiment" in body and (
+        "objective" not in body or not actions[body["objective"]["action"]]["weight"]
+    ):
+        raise Failure(
+            400,
+            "invalid_experiment",
+            "An experiment requires a nonzero weighted objective.",
+        )
+    settings = body.get("feed", {})
+    try:
+        mass = sum(float(w) for w in settings.get("space_weights", {}).values())
+        if not np.isfinite(mass):
+            raise ValueError
+    except (OverflowError, ValueError):
+        raise Failure(400, "invalid_feed", "Supply finite positive weights.") from None
+    if settings.get("strict") and not settings.get("diverse", True):
+        raise Failure(400, "invalid_feed", "Strict mode requires diversity.")
     raw = packed(body)
     row = db.execute(
         "SELECT revision,body AS fingerprint FROM policies WHERE app=? AND surface=? ORDER BY revision DESC LIMIT 1",
@@ -92,7 +112,7 @@ def profile_revision(db, app, actor):
 def profile(db, app, actor, surface, policy, now):
     """Compute one contribution per document. Preserve underlying evidence on undo."""
     args = (app, actor)
-    trace, hidden = {}, set()
+    weights, hidden = {}, set()
     rows = db.execute(
         "SELECT * FROM evidence WHERE app=? AND actor=? AND surface=? AND origin>? ORDER BY origin,action",
         (*args, surface, now - EVIDENCE_WINDOW),
@@ -100,8 +120,7 @@ def profile(db, app, actor, surface, policy, now):
     candidates = {}
     for row in rows:
         doc = row["document_id"]
-        entry = trace.setdefault(doc, {"weight": 0.0, "basis": "observations"})
-        entry["weight"] += row["weight"]
+        weights[doc] = weights.get(doc, 0.0) + row["weight"]
         if row["visit_id"] and row["policy_revision"] == policy["revision"]:
             candidates[doc] = row["visit_id"]
     active_version = (
@@ -122,21 +141,14 @@ def profile(db, app, actor, surface, policy, now):
             version=active_version,
         )
         if score and score.get("probability") is not None:
-            trace[doc] = {
-                "weight": score["contribution"],
-                "basis": "logistic",
-                "scorer_probability": score["probability"],
-                "cutoff": score["cutoff"],
-                "visit_id": visit,
-                "version": score["version"],
-            }
+            weights[doc] = score["contribution"]
     outcomes = db.execute(
         """SELECT document_id,SUM(weight) AS weight FROM occurrences
                              WHERE app=? AND actor=? AND status='confirmed' GROUP BY document_id""",
         args,
     )
     for row in outcomes:
-        trace[row["document_id"]] = {"weight": row["weight"], "basis": "outcome"}
+        weights[row["document_id"]] = row["weight"]
     for row in db.execute(
         """SELECT * FROM states WHERE app=? AND actor=? AND value=1
                              ORDER BY abs(weight),weight DESC,key""",
@@ -144,23 +156,43 @@ def profile(db, app, actor, surface, policy, now):
     ):
         if row["hide"]:
             hidden.add(row["document_id"])
-        trace[row["document_id"]] = {
-            "weight": row["weight"],
-            "basis": "explicit",
-            "key": row["key"],
-        }
-    for entry in trace.values():
-        entry["weight"] = min(1.0, max(-1.0, entry["weight"]))
-    return {doc: item["weight"] for doc, item in trace.items()}, hidden, trace
+        weights[row["document_id"]] = row["weight"]
+    return {doc: min(1.0, max(-1.0, w)) for doc, w in weights.items()}, hidden
+
+
+def validated(db, app, parts, *, register=False):
+    try:
+        blocks = vectors.parse(parts)
+        vectors.check_spaces(db, app, blocks, register=register)
+        return blocks
+    except vectors.IncompatibleSpace as exc:
+        raise Failure(400, "incompatible_space", str(exc)) from None
+    except (ValueError, TypeError, OverflowError, KeyError):
+        raise Failure(
+            400,
+            "invalid_vector",
+            "Supply finite nonzero rows or matching sparse coordinates and weights.",
+        ) from None
+
+
+@dataclass(frozen=True)
+class Catalog:
+    generation: int
+    docs: dict
+    indexes: dict
+    spaces: dict
+    public: frozenset[str]
+    public_docs: list
+    public_digest: str
 
 
 class Engine:
-    def __init__(self, encoder):
-        self.encoder = encoder
+    def __init__(self):
         self.cache = {}
+        self.groups = {}
         self.lock = RLock()
 
-    def document(self, db, app, doc, revision, body):
+    def document(self, db, app, doc, revision, body, now=None):
         old = db.execute(
             "SELECT revision,fingerprint FROM documents WHERE app=? AND id=?",
             (app, doc),
@@ -168,53 +200,37 @@ class Engine:
         fingerprint = digest(body)
         if same_revision(old, revision, fingerprint):
             return {"revision": revision}
-        vectors, length = None, 0
+        blob, layout, attributes = None, None, None
         if body:
-            parts = body["parts"]
-            texts = [p["text"] for p in parts if "text" in p]
-            length = sum(len(text.split()) for text in texts)
-            for part in parts:
-                if "vector" in part and (
-                    part["space_id"] != self.encoder.space_id
-                    or len(part["vector"]) != 384
-                ):
-                    raise Failure(
-                        400,
-                        "incompatible_space",
-                        "Supply a 384-dimensional vector in the configured encoder space.",
-                    )
-            try:
-                encoded = iter(self.encoder.encode(texts) if texts else ())
-            except Exception as exc:
-                raise Failure(
-                    503,
-                    "encoder_unavailable",
-                    "Cannot publish this document until encoding succeeds.",
-                ) from exc
-            matrix = np.array(
-                [next(encoded) if "text" in p else p["vector"] for p in parts],
-                dtype="<f4",
+            # The host owns the original parts. The fingerprint still covers
+            # the entire write, including the unnormalized inputs.
+            attributes = packed(
+                {k: body[k] for k in ("visibility", "metadata") if k in body}
             )
-            norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-            if (
-                matrix.shape != (len(parts), 384)
-                or not np.isfinite(norms).all()
-                or (norms == 0).any()
-            ):
+            parts = body["parts"]
+            if any(isinstance(p, dict) and "text" in p for p in parts):
                 raise Failure(
-                    400, "invalid_vector", "All parts require finite, nonzero vectors."
+                    400,
+                    "vectors_required",
+                    "Encode text in the host and publish vector parts at a higher revision.",
                 )
-            vectors = (matrix / norms).astype("<f4").tobytes()
+            blob, layout = vectors.encode(validated(db, app, parts, register=True))
+            if old is None:
+                db.execute(
+                    "INSERT OR IGNORE INTO published VALUES (?,?,?)",
+                    (app, doc, time.time() if now is None else now),
+                )
         db.execute(
-            "INSERT OR REPLACE INTO documents VALUES (?,?,?,?,?,?,?)",
+            """INSERT OR REPLACE INTO documents (app,id,revision,fingerprint,body,vectors,length,vector_layout) VALUES (?,?,?,?,?,?,?,?)""",
             (
                 app,
                 doc,
                 revision,
                 fingerprint,
-                packed(body) if body else None,
-                vectors,
-                length,
+                attributes,
+                blob,
+                0,
+                layout,
             ),
         )
         db.execute(
@@ -231,28 +247,47 @@ class Engine:
         generation = row[0] if row else 0
         with self.lock:
             cached = self.cache.get(app)
-            if cached and cached[0] == generation:
-                return cached[1]
-            docs = {}
+            if cached and cached.generation == generation:
+                return cached
+            docs: dict[str,dict] = {}
+            spaces = {}
             for r in db.execute(
-                "SELECT * FROM documents WHERE app=? AND body IS NOT NULL ORDER BY id",
+                """SELECT d.*,p.created AS published FROM documents d LEFT JOIN published p USING(app,id)
+                    WHERE d.app=? AND d.body IS NOT NULL ORDER BY d.id""",
                 (app,),
             ):
                 body = json.loads(r["body"])
+                blocks = vectors.decode(r["vectors"], r["vector_layout"])
+                for space, block in blocks.items():
+                    spaces[space] = (block.kind, block.width)
                 docs[r["id"]] = {
                     "id": r["id"],
                     "revision": r["revision"],
                     "visibility": body.get("visibility", "restricted"),
                     "metadata": body.get("metadata", {}),
                     "length": r["length"],
-                    "vectors": np.frombuffer(r["vectors"], dtype="<f4").reshape(
-                        -1, 384
-                    ),
+                    "published": r["published"],
+                    "blocks": blocks,
+                    "center": {
+                        space: vectors.center(block) for space, block in blocks.items()
+                    },
                 }
-            self.cache[app] = (generation, docs)
-            return docs
+            indexes = retrieval.build_indexes(docs, spaces)
+            public_docs = [d for d in docs.values() if d["visibility"] == "public"]
+            ids = [d["id"] for d in public_docs]
+            self.cache[app] = Catalog(
+                generation,
+                docs,
+                indexes,
+                spaces,
+                frozenset(ids),
+                public_docs,
+                digest(ids),
+            )
+            return self.cache[app]
 
     def recommend(self, db, app, body, now):
+        started = time.perf_counter()
         actor, surface = actor_key(body["actor"]), body["surface"]
         policy = get_policy(db, app, surface)
         prev = db.execute(
@@ -271,15 +306,20 @@ class Engine:
                 "profile_watermark_unavailable",
                 "The requested profile revision is not available.",
             )
-        catalog = self.catalog(db, app)
-        weights, hidden, _ = profile(db, app, actor, surface, policy, now)
+        snapshot = self.catalog(db, app)
+        generation, catalog, public = (
+            snapshot.generation,
+            snapshot.docs,
+            snapshot.public,
+        )
+        weights, hidden = profile(db, app, actor, surface, policy, now)
         scope = body["eligibility"]
         allowed = (
-            {k for k, d in catalog.items() if d["visibility"] == "public"}
+            public
             if scope["mode"] == "public"
             else set(scope["document_ids"]).intersection(catalog)
         )
-        eligible = allowed - hidden
+        eligible = allowed - hidden if hidden else allowed
         if prev:
             old = json.loads(prev["response"])
             valid = now < prev["created"] + DECISION_TTL and all(
@@ -294,41 +334,127 @@ class Engine:
                 "decision_superseded",
                 "This decision expired or a selected item changed eligibility or revision.",
             )
-        docs = [catalog[k] for k in sorted(eligible)]
+        # Never write per-actor history into the shared catalog cache.
+        # Catalog iteration is already in stable document ID order.
+        docs = (
+            snapshot.public_docs
+            if eligible is public
+            else [d for k, d in catalog.items() if k in eligible]
+            if len(eligible) * 5 >= len(catalog)
+            else [catalog[k] for k in sorted(eligible)]
+        )
+        options = feed.Settings(**policy.get("feed", {}))
+        exp = feed.experiment(policy, app, actor, surface)
+        control = exp["control"] if exp and exp["arm"] == "control" else None
+        key, groups = feed.inventory(
+            db,
+            app,
+            docs,
+            generation,
+            options,
+            self.groups,
+            snapshot.public_digest if eligible is public else None,
+        )
         # A public topic card may seed a feed even when the host only wants to
         # display articles. Restricted source vectors require current authorization.
-        source_ids = (
-            allowed | {k for k, d in catalog.items() if d["visibility"] == "public"}
-        ) - hidden
-        interests = [
-            (v, weight)
-            for k, weight in sorted(weights.items())
-            if k in source_ids
-            for v in catalog[k]["vectors"]
-        ]
+        source_ids = eligible if allowed is public else (allowed | public) - hidden
+        interests = defaultdict(list)
+
+        def add(blocks, weight, centers=None):
+            for space, block in blocks.items():
+                if options.space_weights and space not in options.space_weights:
+                    continue
+                rows = (
+                    [centers[space]]
+                    if centers is not None and block.kind == "dense"
+                    else block.rows
+                )
+                interests[space].extend((row, weight) for row in rows)
+
+        for k, weight in sorted(weights.items()):
+            if weight and k in source_ids:
+                add(catalog[k]["blocks"], weight)
         seed_ids = set(body.get("seed_document_ids", [])) & source_ids
-        for k in sorted(seed_ids - eligible):
-            interests.append((catalog[k]["vectors"].mean(axis=0), 1.0))
+        for k in sorted(seed_ids):
+            add(catalog[k]["blocks"], 1.0, catalog[k]["center"])
+        temporary = validated(db, app, body.get("seed_vectors", []))
+        add(temporary, 1.0)
+        queries = [
+            {space: vectors.center(vectors.Block(block.kind, [row]))}
+            for space, block in temporary.items()
+            if space in interests
+            for row in block.rows
+        ]
+        info, selection, past = feed.prepare(
+            db,
+            app,
+            actor,
+            surface,
+            now,
+            catalog,
+            docs,
+            groups,
+            source_ids,
+            weights,
+            seed_ids,
+            options,
+            control,
+            queries,
+        )
+        info.update(
+            inventory=key,
+            catalog_generation=generation,
+            requested=body["limit"],
+            history_complete=body.get("history_complete", False),
+            experiment=exp,
+            eligibility_mode=scope["mode"],
+        )
+        if control == "popular":
+            counts = dict(
+                db.execute(
+                    """SELECT document_id,COUNT(DISTINCT token) FROM events
+                WHERE app=? AND surface=? AND effective=1 AND occurred<=? AND received<=?
+                AND json_extract(body,'$.action')='$visible' GROUP BY document_id""",
+                    (app, surface, now, now),
+                )
+            )
+            docs = [dict(d, popularity=counts.get(d["id"], 0)) for d in docs]
         active = db.execute(
-            """SELECT a.version,m.model FROM vw_active a JOIN vw_versions m
+            """SELECT a.version,m.model,m.diagnostics FROM vw_active a JOIN vw_versions m
                     USING(app,surface,policy_revision,version) WHERE app=? AND surface=? AND policy_revision=?""",
             (app, surface, policy["revision"]),
         ).fetchone()
         seed = int(digest([app, actor, body["request_id"]])[:8], 16)
+        prepared = time.perf_counter()
         selected, audit = ranking.rank(
             docs,
             interests,
-            [k for k in body.get("seed_document_ids", []) if k in eligible],
+            [],
             body.get("context", {}),
             policy.get("context_matches", {}),
             body["limit"],
             seed,
             model=active["model"] if active else None,
+            decision=selection,
+            past=past,
+            indexes=snapshot.indexes,
+            feature_version=json.loads(active["diagnostics"]).get("feature_version", 1)
+            if active
+            else ranking.FEATURE_VERSION,
         )
+        ranked = time.perf_counter()
+        audit["feed"] = info
         audit["logistic_version"] = learning.active_version(
             db, app, surface, policy["revision"]
         )
-        audit["embedding_space"] = self.encoder.space_id
+        audit["embedding_spaces"] = {
+            space: {"type": kind, "width": width}
+            for space, (kind, width) in snapshot.spaces.items()
+            if space in audit["retrieval"].get("scored", {})
+        }
+        audit["query_counts"] = {
+            space: len(block.rows) for space, block in temporary.items()
+        }
         items = []
         for item in selected:
             token = secrets.token_urlsafe(24)
@@ -353,6 +479,11 @@ class Engine:
             "policy_revision": policy["revision"],
             "profile_revision": rev,
             "items": items,
+        }
+        audit["timing_ms"] = {
+            "prepare": 1000 * (prepared - started),
+            "rank": 1000 * (ranked - prepared),
+            "before_decision_write": 1000 * (time.perf_counter() - started),
         }
         db.execute(
             "INSERT INTO decisions VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -478,26 +609,20 @@ def ingest(db, app, body, scopes, now):
             else:
                 result.update(status="rejected", code="event_id_conflict")
             continue
-        occurred = datetime.fromisoformat(event["occurred_at"]).timestamp()
+        occurred = datetime.fromisoformat(event["occurred_at"].upper()).timestamp()
         token = event.get("impression_token")
-        impression = (
-            db.execute("SELECT * FROM impressions WHERE token=?", (token,)).fetchone()
-            if token
-            else None
-        )
-        if token and (
-            not impression
-            or (
-                impression["app"],
-                impression["actor"],
-                impression["surface"],
-                impression["policy_revision"],
-                impression["document_id"],
-            )
-            != (app, actor, surface, rev, doc)
-        ):
-            result.update(status="rejected", code="invalid_attribution")
-            continue
+        impression = None
+        if token:
+            impression = db.execute(
+                """SELECT i.context, i.doc_length FROM impressions i
+                   JOIN decisions d USING(app,request_id)
+                   WHERE token=? AND i.app=? AND i.actor=? AND i.surface=?
+                   AND i.policy_revision=? AND i.document_id=? AND d.created<=?""",
+                (token, app, actor, surface, rev, doc, occurred),
+            ).fetchone()
+            if not impression:
+                result.update(status="rejected", code="invalid_attribution")
+                continue
         current = db.execute(
             "SELECT length FROM documents WHERE app=? AND id=? AND body IS NOT NULL",
             (app, doc),
@@ -551,4 +676,13 @@ def ingest(db, app, body, scopes, now):
                           DO UPDATE SET revision=revision+1""",
                 (app, actor),
             )
+    statuses = Counter((r["status"], r.get("code", "")) for r in results)
+    db.executemany(
+        """INSERT INTO delivery_counts VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(app,surface,policy_revision,hour,status,code) DO UPDATE SET n=n+excluded.n""",
+        [
+            (app, surface, rev, int(now // 3600), status, code, n)
+            for (status, code), n in statuses.items()
+        ],
+    )
     return {"profile_revision": profile_revision(db, app, actor), "results": results}

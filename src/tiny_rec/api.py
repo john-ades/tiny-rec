@@ -11,7 +11,6 @@ from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
 
 from . import engine
-from .ranking import GraniteEncoder
 from .store import connect, initialize, packed
 
 CONTRACT = yaml.safe_load(files("tiny_rec").joinpath("openapi.yaml").read_text())
@@ -26,9 +25,9 @@ def validator(name):
     )
 
 
-def create_app(db_path, credentials, clock=None, encoder=None):
+def create_app(db_path, credentials, clock=None):
     initialize(db_path)
-    core = engine.Engine(encoder if encoder is not None else GraniteEncoder())
+    core = engine.Engine()
     now = clock or time.time
 
     api = FastAPI(title="Tiny Rec")
@@ -60,12 +59,24 @@ def create_app(db_path, credentials, clock=None, encoder=None):
             data = await req.json()
             packed(data)  # reject nonfinite or overflowed JSON numbers
         except (ValueError, UnicodeError, OverflowError):
-            raise engine.Failure(400, "invalid_json", "Expected finite JSON values.")
+            raise engine.Failure(
+                400, "invalid_json", "Expected finite JSON values."
+            ) from None
+        # Legacy payloads may only replay a matching committed fingerprint.
+        if (
+            schema == "DocumentWrite"
+            and isinstance(data, dict)
+            and isinstance(data.get("parts"), list)
+            and any(isinstance(p, dict) and "text" in p for p in data["parts"])
+        ):
+            if type(data.get("revision")) is int and 0 < data["revision"] <= 2**63 - 1:
+                return data
+            raise engine.Failure(400, "invalid_request", "Expected a valid revision.")
         err = next(validator(schema).iter_errors(data), None)
         if err is not None:
             path = ".".join(str(k) for k in err.absolute_path) or "body"
             raise engine.Failure(
-                400, "invalid_request", f"Invalid {path}: {err.message}"
+                400, "invalid_request", f"Invalid {path} ({err.validator})."
             )
         return data
 
@@ -83,7 +94,7 @@ def create_app(db_path, credentials, clock=None, encoder=None):
         auth = authenticate(request, "catalog")
         b = await payload(request, "DocumentWrite")
         return await run_in_threadpool(
-            tx, core.document, auth["app"], document_id, b["revision"], b
+            tx, core.document, auth["app"], document_id, b["revision"], b, now()
         )
 
     @api.delete("/v1/documents/{document_id}")
@@ -96,7 +107,7 @@ def create_app(db_path, credentials, clock=None, encoder=None):
         except (KeyError, ValueError):
             raise engine.Failure(
                 400, "invalid_revision", "Supply a positive integer revision."
-            )
+            ) from None
         return await run_in_threadpool(
             tx, core.document, auth["app"], document_id, revision, None
         )

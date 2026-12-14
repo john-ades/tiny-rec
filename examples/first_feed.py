@@ -1,133 +1,132 @@
-"""Publish a small catalog and request a personalized feed from a running Tiny Rec server."""
+"""A reader starts with gardening, then saves a recommendation on another topic."""
 
-import json
+import asyncio
 import os
 from datetime import UTC, datetime
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
+import httpx
 
-def event(action, document_id, **fields):
-    return {
-        "event_id": uuid4().hex,
-        "action": action,
-        "document_id": document_id,
-        "occurred_at": datetime.now(UTC).isoformat(),
-        **fields,
-    }
+ARTICLES = {
+    "balcony": ("garden", "Growing tomatoes on a balcony"),
+    "soil": ("garden", "Making compost for vegetable beds"),
+    "piano": ("jazz", "Your first jazz piano chords"),
+    "swing": ("jazz", "Finding the swing rhythm in a jazz trio"),
+    "lens": ("photo", "Choosing a lens for portrait photography"),
+    "sky": ("photo", "Photographing the night sky"),
+}
 
 
-def main():
-    token = os.environ.get("TINY_REC_TOKEN")
-    if not token:
-        raise SystemExit(
-            "Set TINY_REC_TOKEN to a bearer token configured on the server."
+async def demo(client: httpx.AsyncClient):
+    async def call(method, path, **body):
+        response = await client.request(method, "/v1" + path, json=body)
+        return response.raise_for_status().json()
+
+    reader = {"actor": {"kind": "user", "id": uuid4().hex}, "surface": "first-feed"}
+    await call(
+        "PUT",
+        "/surfaces/first-feed/policy",
+        revision=1,
+        actions={"save": {"kind": "state", "key": "saved", "weight": 1}},
+        objective={"action": "save", "window_seconds": 86400},
+    )
+    for doc, (topic, _title) in {
+        **ARTICLES,
+        "signup": ("garden", "Vegetable gardening"),
+    }.items():
+        await call(
+            "PUT",
+            "/documents/" + doc,
+            revision=1,
+            visibility="public",
+            metadata={"cluster": topic},
+            parts=[
+                {
+                    "name": "topic",
+                    "space_id": "demo-topics-v1",
+                    "vector": [int(topic == t) for t in ("garden", "jazz", "photo")],
+                }
+            ],
         )
-    base_url = os.environ.get("TINY_REC_URL", "http://127.0.0.1:8000").rstrip("/")
 
-    def call(method, path, body):
-        request = Request(
-            base_url + "/v1" + path,
-            data=json.dumps(body).encode("utf-8"),
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": "application/json",
-            },
-            method=method,
+    async def recommend(limit, **options):
+        request_id = uuid4().hex
+        result = await call(
+            "POST",
+            "/recommend",
+            **reader,
+            request_id=request_id,
+            eligibility={"mode": "allowlist", "document_ids": list(ARTICLES)},
+            limit=limit,
+            **options,
         )
-        try:
-            with urlopen(request, timeout=60) as response:
-                return json.load(response)
-        except HTTPError as exc:
-            raise SystemExit(
-                f"{method} {path} returned {exc.code}: {exc.read().decode()}"
-            ) from exc
-        except URLError as exc:
-            raise SystemExit(f"Could not reach {base_url}: {exc.reason}") from exc
-
-    actor = {"kind": "user", "id": uuid4().hex}
-    surface = "home"
-
-    def send(revision, events):
-        batch = {
-            "actor": actor,
-            "surface": surface,
-            "policy_revision": revision,
-            "events": events,
-        }
-        result = call("POST", "/events", batch)
-        for row in result["results"]:
-            if row["status"] not in {"accepted", "duplicate"}:
-                raise SystemExit(f"Event delivery needs attention: {row}")
+        if os.getenv("TINY_REC_TOKEN"):
+            print("Request ID", request_id)
         return result
 
-    policy = call(
-        "PUT",
-        f"/surfaces/{surface}/policy",
-        {
-            "revision": 1,
-            "actions": {
-                "chosen": {"kind": "state", "key": "interest", "weight": 1},
-                "opened": {
-                    "kind": "observation",
-                    "reducer": "presence",
-                    "weight": 0.05,
-                },
-                "bookmark": {"kind": "state", "key": "saved", "weight": 0.8},
-            },
-            "objective": {"action": "bookmark", "window_seconds": 86400},
-        },
-    )
-    titles = {
-        "garden": "Growing vegetables",
-        "tomatoes": "Caring for tomato seedlings",
-        "jazz": "A guide to jazz improvisation",
-    }
-    for document_id, title in titles.items():
-        call(
-            "PUT",
-            f"/documents/{document_id}",
-            {
-                "revision": 1,
-                "visibility": "public",
-                "parts": [{"name": "title", "text": title}],
-            },
+    def event(card, action, **fields):
+        return dict(
+            event_id=uuid4().hex,
+            action=action,
+            document_id=card["document_id"],
+            impression_token=card["impression_token"],
+            occurred_at=datetime.now(UTC).isoformat(),
+            **fields,
         )
 
-    # This reader picked gardening at signup. Only the two articles belong in the feed.
-    signup = send(
-        policy["revision"], [event("chosen", "garden", value=True, state_revision=1)]
-    )
-    request_id = uuid4().hex
-    feed = call(
-        "POST",
-        "/recommend",
-        {
-            "actor": actor,
-            "surface": surface,
-            "request_id": request_id,
-            "limit": 2,
-            "eligibility": {"mode": "allowlist", "document_ids": ["tomatoes", "jazz"]},
-            "min_profile_revision": signup["profile_revision"],
-        },
-    )
-    print("Request ID:", request_id)
-    print("Ranked feed:", ", ".join(item["document_id"] for item in feed["items"]))
-    if not feed["items"]:
-        raise SystemExit("The example expected an eligible article.")
+    initial = await recommend(2, seed_document_ids=["signup"])
+    first, other = initial["items"]
+    print("Signed up for gardening")
+    for card in (first, other):
+        print("  ", ARTICLES[card["document_id"]][1])
 
-    # Only the first card was displayed.
-    item = feed["items"][0]
-    document_id = item["document_id"]
-    print("Displayed:", titles[document_id])
-    impression = item["impression_token"]
-    feedback = send(
-        feed["policy_revision"],
-        [event("$visible", document_id, impression_token=impression)],
+    saved = ARTICLES[other["document_id"]]
+    print("Saved  ", saved[1])
+    feedback = await call(
+        "POST",
+        "/events",
+        **reader,
+        policy_revision=initial["policy_revision"],
+        events=[
+            event(first, "$visible"),
+            event(other, "$visible"),
+            event(other, "save", value=True, state_revision=1),
+        ],
     )
-    print("Feedback:", ", ".join(row["status"] for row in feedback["results"]))
+    if any(row["status"] != "accepted" for row in feedback["results"]):
+        raise SystemExit(feedback["results"])
+    updated = await recommend(1, min_profile_revision=feedback["profile_revision"])
+    next_id = updated["items"][0]["document_id"]
+    print("Next   ", ARTICLES[next_id][1])
+    return first["document_id"], other["document_id"], next_id
+
+
+async def main():
+    token = os.getenv("TINY_REC_TOKEN")
+    transport = None
+    with TemporaryDirectory() as folder:
+        if not token:
+            from tiny_rec.api import create_app
+
+            token = "local"
+            credentials = {
+                token: {
+                    "app": "demo",
+                    "scopes": ["catalog", "policy", "recommend", "events"],
+                }
+            }
+            app = create_app(Path(folder) / "demo.sqlite", credentials)
+            transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            base_url=os.getenv("TINY_REC_URL", "http://127.0.0.1:8000"),
+            transport=transport,
+            headers={"Authorization": "Bearer " + token},
+            timeout=60,
+        ) as client:
+            await demo(client)
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

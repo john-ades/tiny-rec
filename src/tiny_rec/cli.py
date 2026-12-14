@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import math
 import os
 import sys
 import time
@@ -18,7 +19,7 @@ def timestamp(value):
     except ValueError:
         result = datetime.fromisoformat(value)
         if result.tzinfo is None:
-            raise argparse.ArgumentTypeError("Include a timezone.")
+            raise argparse.ArgumentTypeError("Include a timezone.") from None
         return result.timestamp()
 
 
@@ -46,6 +47,13 @@ def main(argv=None):
     )
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
+    migrate = cmds.add_parser(
+        "claim-legacy",
+        help="Assign one verified 384-dimensional space to all unidentified live items in this app",
+    )
+    db_arg(migrate)
+    migrate.add_argument("--app", required=True)
+    migrate.add_argument("--space-id", required=True)
     for name in ("train", "versions", "rollback", "promote"):
         sub = cmds.add_parser(name)
         model_args(sub)
@@ -59,11 +67,16 @@ def main(argv=None):
     db_arg(coverage)
     for name in ("app", "surface"):
         coverage.add_argument("--" + name, required=True)
+    coverage.add_argument(
+        "--all-channels-revision",
+        type=int,
+        help="also attest complete organic and recommendation outcomes across the app for this experiment revision",
+    )
     coverage.add_argument("--start", type=timestamp, required=True)
     coverage.add_argument("--end", type=timestamp, required=True)
     dump = cmds.add_parser(
         "inspect",
-        help="inspect an original VW decision or the inputs to a visit prediction",
+        help="inspect an original decision or the inputs to a visit prediction",
     )
     model_args(dump)
     dump.add_argument("--request-id")
@@ -97,6 +110,17 @@ def main(argv=None):
         )
         return 0
     initialize(args.db)
+    if cmd == "claim-legacy":
+        from .vectors import claim_legacy
+
+        with closing(connect(args.db)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                count = claim_legacy(db, args.app, args.space_id)
+            except ValueError as exc:
+                cli.error(str(exc))
+        print(json.dumps({"updated": count}))
+        return 0
     as_of = getattr(args, "as_of", None)
     now = time.time() if as_of is None else as_of
     from . import bandit, learning
@@ -107,17 +131,33 @@ def main(argv=None):
             if cmd in {"train", "coverage", "promote", "rollback"}
             else "BEGIN"
         )
-        key = (
-            (args.app, args.surface, args.revision) if hasattr(args, "revision") else ()
-        )
+        key = args.app, args.surface, getattr(args, "revision", None)
         if cmd == "coverage":
-            if args.end < args.start or args.end > time.time() + 1:
+            if (
+                not math.isfinite(args.start)
+                or not math.isfinite(args.end)
+                or args.end < args.start
+                or args.end > time.time() + 1
+            ):
                 cli.error("attest only a completed interval with end >= start")
             db.execute(
                 "INSERT OR IGNORE INTO coverage VALUES (?,?,?,?)",
                 (args.app, args.surface, args.start, args.end),
             )
             result = {"start": args.start, "end": args.end}
+            if args.all_channels_revision is not None:
+                scope = (args.app, args.surface, args.all_channels_revision)
+                policy = db.execute(
+                    "SELECT body FROM policies WHERE app=? AND surface=? AND revision=?",
+                    scope,
+                ).fetchone()
+                if not policy or "experiment" not in json.loads(policy[0]):
+                    cli.error("all-channel coverage requires an experiment revision")
+                db.execute(
+                    "INSERT OR IGNORE INTO experiment_coverage VALUES (?,?,?,?,?)",
+                    (*scope, args.start, args.end),
+                )
+                result["all_channels_revision"] = args.all_channels_revision
         elif cmd == "inspect":
             if args.request_id:
                 record = db.execute(

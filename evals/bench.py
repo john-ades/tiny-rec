@@ -1,0 +1,365 @@
+"""Small local workload benchmark. Never writes to a supplied database."""
+
+import importlib.metadata
+import platform
+import resource
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import UTC, datetime
+from pathlib import Path
+
+import numpy as np
+from packaging.requirements import Requirement
+
+from tiny_rec import bandit, learning, store
+
+from .metrics import distribution
+
+
+def _peak():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
+        1 if sys.platform == "darwin" else 1024
+    )
+
+
+def _footprint(granite):
+
+    import tiny_rec
+
+    pending = ["tiny-rec"]
+    packages = {}
+    while pending:
+        dist = importlib.metadata.distribution(pending.pop())
+        name = dist.metadata["Name"]
+        if name in packages:
+            continue
+        packages[name] = sum(f.size or 0 for f in dist.files or [])
+        for raw in dist.requires or []:
+            req = Requirement(raw)
+            if not req.marker or req.marker.evaluate({"extra": ""}):
+                pending.append(req.name)
+    root = Path(tiny_rec.__file__).parent
+    files = []
+    if granite:
+        from huggingface_hub import try_to_load_from_cache
+
+        from examples.granite_embeddings import GRANITE, REVISION
+
+        files = [
+            try_to_load_from_cache(GRANITE, f, revision=REVISION)
+            for f in ("onnx/model.onnx", "tokenizer.json")
+        ]
+    if any(f.name.endswith(".pth") for f in importlib.metadata.files("tiny-rec") or []):
+        packages["tiny-rec"] += sum(
+            p.stat().st_size for p in root.iterdir() if p.is_file()
+        )
+    sizes = [Path(p).stat().st_size for p in files if isinstance(p, str)]
+    model = sum(sizes) if files and len(sizes) == len(files) else None
+    return {
+        "distributions": packages,
+        "runtime_packages_bytes": sum(packages.values()),
+        "cached_encoder_bytes": model,
+        "installed_plus_encoder_bytes": sum(packages.values()) + model
+        if model
+        else None,
+    }
+
+
+def timed(fn, n, workers=1):
+    def run(i):
+        start = time.perf_counter()
+        fn(i)
+        return 1000 * (time.perf_counter() - start)
+
+    cpu = time.process_time()
+    start = time.perf_counter()
+    if workers == 1:
+        vals = [run(i) for i in range(n)]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            vals = list(pool.map(run, range(n)))
+    elapsed = time.perf_counter() - start
+    cpu = time.process_time() - cpu
+    return {
+        "wall_s": elapsed,
+        "per_second": n / elapsed,
+        "cpu_ms_per_op": cpu * 1000 / n,
+        "ms": distribution(vals),
+    }
+
+
+def _bytes(db):
+    return (
+        db.execute("PRAGMA page_count").fetchone()[0]
+        * db.execute("PRAGMA page_size").fetchone()[0]
+    )
+
+
+def benchmark(
+    documents=100,
+    requests=25,
+    limit=10,
+    workers=1,
+    granite=False,
+    *,
+    dimensions=384,
+    terms=0,
+    rows=0,
+    retrieval_mode="cascade",
+):
+    import psutil
+    from fastapi.testclient import TestClient
+
+    from tiny_rec.api import create_app
+
+    if (
+        min(documents, requests, limit, workers, dimensions) <= 0
+        or min(terms, rows) < 0
+    ):
+        raise ValueError("all workload dimensions must be positive")
+    if granite and (terms or rows or dimensions != 384):
+        raise ValueError("Use precomputed vectors for mixed representation benchmarks")
+    process = psutil.Process()
+    idle = process.memory_info().rss
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "benchmark.sqlite"
+        token = {
+            "bench": {
+                "app": "bench",
+                "scopes": ["policy", "catalog", "recommend", "events"],
+            }
+        }
+        start = time.perf_counter()
+        app = create_app(path, token)
+        startup = time.perf_counter() - start
+        encoder = None
+        if granite:
+            from examples.granite_embeddings import GraniteEncoder
+
+            encoder = GraniteEncoder()
+        rng = np.random.default_rng(171)
+        with (
+            TestClient(app, headers={"Authorization": "Bearer bench"}) as client,
+            closing(store.connect(path)) as db,
+        ):
+            mixed = bool(terms or rows)
+            extra = {}
+            client.put(
+                "/v1/surfaces/home/policy",
+                json={
+                    "revision": 1,
+                    "actions": {},
+                    "feed": {"retrieval_mode": retrieval_mode},
+                },
+            ).raise_for_status()
+            initial = _bytes(db)
+
+            def publish(i):
+                topic = (
+                    "tomatoes",
+                    "photography",
+                    "architecture",
+                    "baking",
+                    "software",
+                    "geology",
+                    "water",
+                    "elections",
+                )[i % 8]
+                payload = (
+                    {
+                        "space_id": encoder.space_id,
+                        "vector": encoder.encode([f"Guide {i} about {topic}"])[
+                            0
+                        ].tolist(),
+                    }
+                    if encoder
+                    else {
+                        "vector": rng.normal(size=dimensions).tolist(),
+                        "space_id": "benchmark-vectors-v1",
+                    }
+                )
+                parts = [{"name": "title", **payload}]
+                if terms:
+                    parts.append(
+                        {
+                            "name": "terms",
+                            "type": "sparse",
+                            "space_id": "words",
+                            "indices": (
+                                rng.choice(terms * 100, terms, replace=False) + 2**35
+                            ).tolist(),
+                            "values": rng.random(terms).tolist(),
+                        }
+                    )
+                if rows:
+                    parts.append(
+                        {
+                            "name": "patch",
+                            "type": "multivector",
+                            "space_id": "patch",
+                            "vectors": rng.normal(size=(rows, 32)).tolist(),
+                        }
+                    )
+                if mixed and i == 0:
+                    extra["seed_vectors"] = parts
+                client.put(
+                    f"/v1/documents/d{i}",
+                    json={
+                        "revision": 1,
+                        "visibility": "public",
+                        "parts": parts,
+                        **({"metadata": {"cluster": str(i)}} if mixed else {}),
+                    },
+                ).raise_for_status()
+
+            indexing = timed(publish, documents)
+            published = _bytes(db)
+            responses = {}
+
+            def request(i):
+                result = client.post(
+                    "/v1/recommend",
+                    json={
+                        "request_id": str(i),
+                        "actor": {"kind": "user", "id": str(i)},
+                        "surface": "home",
+                        "limit": limit,
+                        "eligibility": {"mode": "public"},
+                        **extra,
+                    },
+                )
+                result.raise_for_status()
+                responses[i] = result.json()["items"][0]
+
+            cold = timed(lambda _: request(-1), 1)
+            warm_bytes = _bytes(db)
+            loaded = process.memory_info().rss
+            warm = timed(request, requests, workers)
+            decided = _bytes(db)
+
+            def event(i):
+                card = responses[i]
+                result = client.post(
+                    "/v1/events",
+                    json={
+                        "actor": {"kind": "user", "id": str(i)},
+                        "surface": "home",
+                        "policy_revision": 1,
+                        "events": [
+                            {
+                                "event_id": str(i),
+                                "action": "$visible",
+                                "impression_token": card["impression_token"],
+                                "document_id": card["document_id"],
+                                "occurred_at": datetime.now(UTC).isoformat(),
+                            }
+                        ],
+                    },
+                )
+                result.raise_for_status()
+                if result.json()["results"][0]["status"] != "accepted":
+                    raise ValueError("visibility was not accepted")
+
+            events = timed(event, requests, workers)
+            final = _bytes(db)
+
+            def repeat(i):
+                result = client.post(
+                    "/v1/recommend",
+                    json={
+                        "request_id": f"repeat-{i}",
+                        "actor": {"kind": "user", "id": str(i)},
+                        "surface": "home",
+                        "limit": limit,
+                        "eligibility": {"mode": "public"},
+                        **extra,
+                    },
+                )
+                result.raise_for_status()
+
+            returning = timed(repeat, requests, workers)
+            repeat_bytes = _bytes(db)
+            restart = timed(lambda _: store.initialize(path), 1)
+            integrity = db.execute("PRAGMA quick_check").fetchone()[0]
+            loaded_with_users = process.memory_info().rss
+            return {
+                "documents": documents,
+                "requests": requests,
+                "limit": limit,
+                "workers": workers,
+                "input": {
+                    "dense": dimensions,
+                    "terms": terms,
+                    "rows": rows,
+                    "mode": retrieval_mode,
+                    "seeded": mixed,
+                    "host_groups": mixed,
+                },
+                "encoder": "granite" if granite else "precomputed_vectors",
+                "host": platform.platform(),
+                "startup_s": startup,
+                "indexing": indexing,
+                "cold": cold,
+                "recommend": warm,
+                "returning": returning,
+                "events": events,
+                "reopen": restart,
+                "integrity": integrity,
+                "storage_bytes": {
+                    "document": (published - initial) / documents,
+                    "first_decision": warm_bytes - published,
+                    "decision_new_actor": (decided - warm_bytes) / requests,
+                    "event": (final - decided) / requests,
+                    "returning_decision": (repeat_bytes - final) / requests,
+                    "user_with_two_feeds_and_event": (repeat_bytes - warm_bytes)
+                    / requests,
+                    "db": repeat_bytes,
+                },
+                "rss_bytes": {
+                    "idle": idle,
+                    "loaded": loaded,
+                    "peak": _peak(),
+                    "end": loaded_with_users,
+                    "loaded_delta_per_document": (loaded - idle) / documents,
+                    "workload_delta_per_user": (loaded_with_users - loaded) / requests,
+                },
+                "footprint": _footprint(granite),
+            }
+
+
+def training(source, scope, as_of):
+    """Measure training and activation against a private copy of captured events."""
+    result = {}
+    with tempfile.TemporaryDirectory() as temp:
+        path = Path(temp) / "copy.sqlite"
+        with closing(store.connect(path)) as db:
+            source.backup(db)
+            for name, module in (("logistic", learning), ("vw", bandit)):
+                with db:
+                    start = time.perf_counter()
+                    cpu = time.process_time()
+                    info = module.train(db, *scope, as_of)
+                    result[name] = {
+                        "train_s": time.perf_counter() - start,
+                        "cpu_s": time.process_time() - cpu,
+                        "status": info["status"],
+                        "counts": info["counts"],
+                        "process_peak_bytes": _peak(),
+                    }
+                    if info["version"] is not None:
+                        table, field = (
+                            ("scorers", "artifact")
+                            if name == "logistic"
+                            else ("vw_versions", "model")
+                        )
+                        result[name]["model_bytes"] = db.execute(
+                            f"SELECT length(cast({field} as blob)) FROM {table} WHERE app=? AND surface=? AND policy_revision=? AND version=?",
+                            (*scope, info["version"]),
+                        ).fetchone()[0]
+                        start = time.perf_counter()
+                        module.promote(db, *scope, info["version"])
+                        result[name]["activation_s"] = time.perf_counter() - start
+    return result

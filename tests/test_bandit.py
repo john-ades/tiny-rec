@@ -1,16 +1,8 @@
 from datetime import UTC, datetime
 
-import numpy as np
 import pytest
 
 from tiny_rec import bandit, engine, store
-
-
-class VectorFixture:
-    space_id = "test-only"
-
-    def encode(self, texts):
-        return np.eye(2, 384, dtype=float)[[0 if s == "initial" else 1 for s in texts]]
 
 
 def install(db, service, mapping):
@@ -30,7 +22,13 @@ def install(db, service, mapping):
                 "revision": 1,
                 "visibility": "public",
                 "metadata": {"topic": text},
-                "parts": [{"name": "title", "text": text}],
+                "parts": [
+                    {
+                        "name": "title",
+                        "space_id": "topics",
+                        "vector": [1, 0] if key == "a" else [0, 1],
+                    }
+                ],
             },
         )
 
@@ -80,7 +78,7 @@ def test_attribution_requires_visible_and_mature_and_tracks_organic_undo(tmp_pat
     p = tmp_path / "state.sqlite3"
     store.initialize(p)
     with store.connect(p) as db:
-        svc = engine.Engine(VectorFixture())
+        svc = engine.Engine()
         install(db, svc, {"kind": "state", "key": "saved", "weight": 1})
         first, unseen = select(db, svc, "u", "r", 100, 2)
         send(db, "u", "vis", first, 101, "$visible")
@@ -115,7 +113,7 @@ def test_train_is_separate_from_activation(tmp_path):
     path = tmp_path / "versions.sqlite3"
     store.initialize(path)
     db = store.connect(path)
-    svc = engine.Engine(VectorFixture())
+    svc = engine.Engine()
     scope = ("app", "home", 1)
     with db:
         install(db, svc, {"kind": "outcome", "weight": 1})
@@ -159,3 +157,31 @@ def test_train_is_separate_from_activation(tmp_path):
             assert bandit.versions(db, *scope)["active"] == 0
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(
+    ("mapping", "data"),
+    [
+        (
+            {"kind": "state", "key": "saved", "weight": 1},
+            {"value": True, "state_revision": 1},
+        ),
+        ({"kind": "observation", "reducer": "presence", "weight": 1}, {}),
+        (
+            {"kind": "outcome", "weight": 1},
+            {"occurrence_id": "buy", "occurrence_revision": 1, "status": "confirmed"},
+        ),
+    ],
+)
+def test_same_time_linked_action_counts_once(tmp_path, mapping, data):
+    path = tmp_path / "state.sqlite"
+    store.initialize(path)
+    with store.connect(path) as db:
+        svc = engine.Engine()
+        install(db, svc, mapping)
+        db.execute("INSERT INTO coverage VALUES ('app','home',0,500)")
+        card = select(db, svc, "u", "r", 100, 1)[0]
+        send(db, "u", "v", card, 101, "$visible")
+        send(db, "u", "a", card, 101, "goal", **data)
+        rows, _ = bandit._rewards(db, ("app", "home", 1), 120)
+        assert [r["rewards"] for r in rows] == [[1]]

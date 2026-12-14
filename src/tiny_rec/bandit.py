@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from bisect import bisect_right
-from collections import defaultdict
 
 from . import learning, ranking
 from .store import packed
@@ -18,25 +17,9 @@ def _active(conn, scope):
     return row[0] if row else 0
 
 
-def _same_target(action, mapping, target, spec):
-    if not mapping or mapping["kind"] != spec["kind"]:
-        return False
-    if spec["kind"] == "state":
-        return mapping["key"] == spec["key"]
-    return action == target
-
-
-def _rewards(conn, scope, as_of):
-    app, surface, revision = scope
-    policies = {
-        (s, r): json.loads(body)
-        for s, r, body in conn.execute(
-            "SELECT surface,revision,body FROM policies WHERE app=?", (app,)
-        )
-    }
-    if (surface, revision) not in policies:
-        raise ValueError("Unknown surface policy revision")
-    policy = policies[surface, revision]
+def _rewards(conn, scope, as_of, *, attribution=None):
+    app, surface, _revision = scope
+    policy = learning._policy(conn, scope)
     objective = policy.get("objective")
     counts = {
         "decisions": 0,
@@ -53,39 +36,17 @@ def _rewards(conn, scope, as_of):
 
     target = objective["action"]
     spec = policy["actions"][target]
-    # Fetch accepted decision-linked and organic corrections. State keys and
-    # occurrence identities live across surfaces and policy revisions in the app.
-    events = conn.execute(
-        """SELECT actor,document_id,surface,policy_revision,event_id,occurred,received,body
-           FROM events WHERE app=? AND effective=1 AND received<=? AND occurred<=?
-           ORDER BY occurred,received,event_id""",
-        (app, as_of, as_of),
-    )
-    by_document = defaultdict(list)
-    seen = {}
-    for actor, document, s, rev, eid, occurred, received, body in events:
-        body = json.loads(body)
-        action = body["action"]
-        if action == "$visible":
-            if (s, rev) == (surface, revision):
-                token = body["impression_token"]
-                previous = seen.get(token)
-                if previous is None or occurred < previous:
-                    seen[token] = occurred
-            continue
-        mapping = policies[s, rev]["actions"].get(action)
-        if not _same_target(action, mapping, target, spec):
-            continue
-        # An occurrence is attributed to the impression token on its initial
-        # confirmation. Organic observations and later corrections cannot turn an
-        # unrelated decision into the owner, even if their visit IDs are reused.
-        body.pop("visit_id", None)
-        body["action"] = target
-        by_document[actor, document].append(
-            learning.Fact(actor, document, occurred, received, body, {}, 0, eid)
+    by_document = learning.objective_facts(conn, scope, policy, as_of)
+    seen = dict(
+        conn.execute(
+            """SELECT token, MIN(occurred) FROM events
+           WHERE app=? AND surface=? AND policy_revision=? AND effective=1
+           AND received<=? AND occurred<=? AND json_extract(body,'$.action')='$visible'
+           GROUP BY token""",
+            (*scope, as_of, as_of),
         )
-
-    ranges = learning._coverage(conn, app, surface)
+    )
+    ranges = learning.coverage(conn, app, surface)
     starts = [lo for lo, _ in ranges]
     decisions = conn.execute(
         """SELECT created,actor,response,audit FROM decisions
@@ -97,6 +58,10 @@ def _rewards(conn, scope, as_of):
     for created, actor, response_json, audit_json in decisions:
         counts["decisions"] += 1
         response, audit = json.loads(response_json), json.loads(audit_json)
+        test = audit.get("feed", {}).get("experiment")
+        if test and test["arm"] == "control" and attribution is None:
+            counts["control_decisions"] = counts.get("control_decisions", 0) + 1
+            continue
         rewards = []
         for item, choice in zip(response["items"], audit["slots"], strict=True):
             if item["document_id"] != choice["document_id"]:
@@ -105,6 +70,13 @@ def _rewards(conn, scope, as_of):
                 )
             token = item["impression_token"]
             start = seen.get(token)
+            if attribution is not None:
+                attribution[token] = {
+                    "visible": start
+                    if start is not None and start >= created
+                    else None,
+                    "label": None,
+                }
             if start is None or start < created:
                 counts["unseen"] += 1
                 rewards.append(None)
@@ -120,16 +92,17 @@ def _rewards(conn, scope, as_of):
                 rewards.append(None)
                 continue
             facts = by_document[actor, item["document_id"]]
-            sample = {"cutoff": start, "visit_id": token}
-            label = learning._label(sample, facts, {}, target, spec, horizon, as_of)
+            label, at = learning._label(facts, spec["kind"], start, horizon, token)
             if label is None:
                 counts["already_held"] += 1
                 rewards.append(None)
                 continue
+            if attribution is not None:
+                attribution[token].update(label=label, outcome_at=at)
             rewards.append(label * spec["weight"])
             counts["observed"] += 1
             counts["positive_labels"] += label
-        if any(r is not None for r in rewards):
+        if attribution is None and any(r is not None for r in rewards):
             records.append({"actor": actor, "audit": audit, "rewards": rewards})
     return records, counts
 
@@ -147,7 +120,12 @@ def train(conn, app, surface, revision, as_of):
            WHERE app=? AND surface=? AND policy_revision=?""",
         scope,
     ).fetchone()[0]
-    info.update(status="trained", version=version, parent_version=_active(conn, scope))
+    info.update(
+        status="trained",
+        feature_version=ranking.FEATURE_VERSION,
+        version=version,
+        parent_version=_active(conn, scope),
+    )
     conn.execute(
         "INSERT INTO vw_versions VALUES (?,?,?,?,?,?,?)",
         (*scope, version, model, packed(info), as_of),

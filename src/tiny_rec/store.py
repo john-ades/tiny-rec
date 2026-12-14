@@ -32,6 +32,9 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS documents (
           app TEXT, id TEXT, revision INTEGER, fingerprint TEXT, body TEXT,
           vectors BLOB, length INTEGER, PRIMARY KEY(app,id));
+        CREATE TABLE IF NOT EXISTS embedding_spaces (
+          app TEXT, space TEXT, kind TEXT NOT NULL, width INTEGER NOT NULL,
+          PRIMARY KEY(app,space));
         CREATE TABLE IF NOT EXISTS catalogs (app TEXT PRIMARY KEY, generation INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS policies (
           app TEXT, surface TEXT, revision INTEGER, body TEXT NOT NULL,
@@ -43,6 +46,17 @@ def initialize(path):
           created REAL, fingerprint TEXT, response TEXT, audit TEXT, vw_version INTEGER,
           PRIMARY KEY(app,request_id));
         CREATE INDEX IF NOT EXISTS decisions_scope ON decisions(app,surface,policy_revision,created);
+        CREATE INDEX IF NOT EXISTS decisions_actor ON decisions(app,actor,surface);
+        CREATE TABLE IF NOT EXISTS feed_inventories (
+          id TEXT PRIMARY KEY, app TEXT NOT NULL, payload BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS published (
+          app TEXT, id TEXT, created REAL, PRIMARY KEY(app,id));
+        CREATE TABLE IF NOT EXISTS experiment_coverage (
+          app TEXT,surface TEXT,revision INTEGER,start REAL,end REAL, CHECK(end>=start),
+          PRIMARY KEY(app,surface,revision,start,end));
+        CREATE TABLE IF NOT EXISTS delivery_counts (
+          app TEXT,surface TEXT,policy_revision INTEGER,hour INTEGER,status TEXT,code TEXT,n INTEGER,
+          PRIMARY KEY(app,surface,policy_revision,hour,status,code));
         CREATE TABLE IF NOT EXISTS impressions (
           token TEXT PRIMARY KEY, app TEXT, request_id TEXT, actor TEXT, surface TEXT,
           policy_revision INTEGER, document_id TEXT, context TEXT, doc_length INTEGER);
@@ -76,6 +90,12 @@ def initialize(path):
           app TEXT, surface TEXT, policy_revision INTEGER, version INTEGER,
           PRIMARY KEY(app,surface,policy_revision));
         """)
+        db.execute("BEGIN IMMEDIATE")
+        if not any(
+            row[1] == "vector_layout"
+            for row in db.execute("PRAGMA table_info(documents)")
+        ):
+            db.execute("ALTER TABLE documents ADD COLUMN vector_layout TEXT")
         init_learning(db)
         db.commit()
     finally:

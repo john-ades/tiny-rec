@@ -1,0 +1,14 @@
+{
+  "judgments": [
+    {"seed":"Tomato plants for a small balcony in pots","grades":{"tomatoes":3,"pots":3,"soil":1}},
+    {"seed":"Setting camera aperture for a portrait","grades":{"exposure":3,"camera":2,"portrait":2}},
+    {"seed":"How to restore a database from a SQLite backup","grades":{"backups":3}},
+    {"seed":"Sourdough bread using a home oven","grades":{"bread":3}},
+    {"seed":"Flower garden for native butterflies","grades":{"flowers":3}},
+    {"seed":"Reading CSV tables in Python","grades":{"python":3}},
+    {"seed":"Long exposures for night sky photographs","grades":{"sky":3,"exposure":1}},
+    {"seed":"Faster database queries with SQLite indexes","grades":{"sql":3,"indexes":3}}
+  ],
+  "objects": ["violin bow", "tennis racket", "wool scarf", "sailing dinghy", "kayak", "drum kit", "road bicycle", "cello", "ceramic vase", "kite", "leather suitcase", "climbing harness"],
+  "topics": ["Maintenance of a", "How to choose a", "What to pay for a", "Repairing a", "History of the", "Local auctions for a", "Making a custom", "Travel with a", "Insurance for a", "How to store a", "Finding a second hand", "How to measure a", "Reviews of a", "Parts for a", "Restoring a", "Buying your first"]
+}

@@ -1,4 +1,4 @@
-"""VW executes in tests. Cached pinned weights enable the real-encoder test."""
+"""Content ranking, conditional choice probabilities and the pinned encoder."""
 
 import json
 import math
@@ -7,7 +7,6 @@ import numpy as np
 import pytest
 
 from tiny_rec.ranking import (
-    GraniteEncoder,
     rank,
 )
 
@@ -16,7 +15,7 @@ def doc(key, vector, **metadata):
     return {"id": key, "revision": 2, "metadata": metadata, "vectors": [vector]}
 
 
-def test_vw_onboarding_context_and_conditional_replay():
+def test_onboarding_context_and_conditional_replay():
     docs = [
         doc("garden", [1, 0]),
         doc("soil", [0.99, 0.01]),
@@ -48,6 +47,17 @@ def test_vw_onboarding_context_and_conditional_replay():
     json.dumps(audit, allow_nan=False)
 
 
+def test_content_probabilities_include_the_winner_in_the_random_draw():
+    docs = [doc("match", [1, 0]), doc("other", [0, 1])]
+    probabilities = {}
+    for seed in range(100):
+        _, audit = rank(docs, [(np.array([1, 0]), 1)], [], {}, {}, 2, seed)
+        first, last = audit["slots"]
+        assert first["support"] == "0x3" and last["probability"] == 1
+        probabilities[first["document_id"]] = first["probability"]
+    assert probabilities == pytest.approx({"match": 0.85 + 0.15 / 2, "other": 0.15 / 2})
+
+
 def test_no_seed_shortlist_is_bounded_and_covers_distinct_directions():
     rows = [doc(str(i), [1, 0]) for i in range(135)] + [doc("rare", [0, 1])]
     items, audit = rank(rows, [], [], {}, {}, 5, 18)
@@ -58,9 +68,11 @@ def test_no_seed_shortlist_is_bounded_and_covers_distinct_directions():
 
 
 def test_cached_real_granite_cls_space():
-    from huggingface_hub import try_to_load_from_cache
+    try_to_load_from_cache = pytest.importorskip(
+        "huggingface_hub"
+    ).try_to_load_from_cache
 
-    from tiny_rec.ranking import GRANITE, REVISION
+    from examples.granite_embeddings import GRANITE, REVISION, GraniteEncoder
 
     if not isinstance(
         try_to_load_from_cache(GRANITE, "onnx/model.onnx", revision=REVISION), str

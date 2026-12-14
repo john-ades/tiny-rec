@@ -7,7 +7,7 @@ import pytest
 from tiny_rec import learning
 
 SCOPE = ("reader", "home", 1)
-POLICY = {
+POLICY: dict = {
     "revision": 1,
     "actions": {
         "open": {"kind": "observation", "weight": 0.1, "reducer": "presence"},
@@ -203,4 +203,27 @@ def test_later_visit_reusing_token_cannot_rewrite_snapshot(db):
     assert (
         learning.score_visit(db, *SCOPE, "user:reader", "article", "one-card", 120)
         == orig
+    )
+
+
+@pytest.mark.parametrize("weight", [-1, -0.5, 0, 0.5, 1])
+def test_prediction_and_preference_have_different_signs_for_negative_actions(
+    db, weight
+):
+    policy = json.loads(json.dumps(POLICY))
+    policy["actions"]["save"]["weight"] = weight
+    db.execute("UPDATE policies SET body=?", (json.dumps(policy),))
+    db.execute("INSERT INTO coverage VALUES ('reader','home',0,500)")
+    for i in range(30):
+        actor = f"user:{i}"
+        record(db, 10, f"o{i}", "open", actor=actor)
+        if i % 2:
+            record(db, 12, f"p{i}", "progress", value=1, actor=actor)
+            record(db, 30, f"s{i}", "save", value=True, state_revision=1, actor=actor)
+    version = learning.train(db, *SCOPE, 250)["version"]
+    learning.promote(db, *SCOPE, version)
+    result = learning.score_visit(db, *SCOPE, "user:1", "article", "v", 250)
+    assert result["probability"] > result["base_rate"]
+    assert result["contribution"] == weight * min(
+        1, 2 * (result["probability"] - result["base_rate"])
     )

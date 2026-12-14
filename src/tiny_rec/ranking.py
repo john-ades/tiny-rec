@@ -4,66 +4,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import tempfile
 import threading
+from collections import Counter
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 
 import numpy as np
-from vowpalwabbit import Workspace
 
-GRANITE = "ibm-granite/granite-embedding-97m-multilingual-r2"
-REVISION = "d0638e6c9b1f30388df3fd3187951b547c422883"
-PRIOR_VERSION = "ccb-content-prior-v1"
+from . import feed, retrieval, vectors
+
+PRIOR_VERSION = "hybrid-v1"
+FEATURE_VERSION = 2
+EPSILON = 0.15
 MAX_CANDIDATES = 64
-VW_ARGS = "--ccb_explore_adf --epsilon 0.15 --quiet --random_seed 17 -b 16 -q sm"
+VW_ARGS = (
+    f"--ccb_explore_adf --epsilon {EPSILON} --quiet --random_seed 17 -b 16 -q sm -q sr"
+)
 _workspace_lock = threading.RLock()
-
-
-class GraniteEncoder:
-    dimensions = 384
-    space_id = f"{GRANITE}@{REVISION}/cls-l2-512"
-
-    def __init__(self):
-        import onnxruntime as ort
-        from huggingface_hub import hf_hub_download
-        from huggingface_hub.errors import LocalEntryNotFoundError
-        from tokenizers import Tokenizer
-
-        def artifact(name):
-            # A pinned local model must remain usable with no network.
-            try:
-                return hf_hub_download(
-                    GRANITE, name, revision=REVISION, local_files_only=True
-                )
-            except LocalEntryNotFoundError:
-                return hf_hub_download(GRANITE, name, revision=REVISION)
-
-        self.tokenizer = Tokenizer.from_file(artifact("tokenizer.json"))
-        self.tokenizer.enable_truncation(max_length=512)
-        options = ort.SessionOptions()
-        options.intra_op_num_threads = 2
-        options.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(
-            artifact("onnx/model.onnx"), options, providers=["CPUExecutionProvider"]
-        )
-
-    def encode(self, texts) -> np.ndarray:
-        result = []
-        for start in range(0, len(texts), 8):
-            batch = self.tokenizer.encode_batch(texts[start : start + 8])
-            feed = {
-                "input_ids": np.asarray([x.ids for x in batch], dtype=np.int64),
-                "attention_mask": np.asarray(
-                    [x.attention_mask for x in batch], dtype=np.int64
-                ),
-            }
-            hidden = self.session.run(["last_hidden_state"], feed)[0]
-            cls = hidden[:, 0, :]
-            result.append(cls / np.linalg.norm(cls, axis=1, keepdims=True))
-        return (
-            np.concatenate(result) if result else np.empty((0, 384), dtype=np.float32)
-        )
 
 
 def _stable_seed(value):
@@ -99,7 +59,7 @@ def _context_score(metadata, context, matches):
 
 def _metadata_features(metadata):
     # Short categorical attributes only. Free text, IDs and arrays of vectors are
-    # inappropriate shared-policy features; full text is carried by Granite.
+    # inappropriate shared-policy features; the host supplies content vectors.
     result = []
     for key in sorted(metadata):
         value = metadata[key]
@@ -109,109 +69,134 @@ def _metadata_features(metadata):
     return sorted(set(result))[:24]
 
 
-def _diverse(indices, centers, count, rng):
-    """Farthest-first coverage within a bounded uniform sample of the eligible tail."""
-    if not count or len(indices) == 0:
-        return []
-    indices = rng.permutation(indices)[: max(count * 4, count)]
-    sample = centers[indices]
-    similarity = np.full(len(indices), -np.inf, dtype=np.float32)
-    used = np.zeros(len(indices), dtype=bool)
-    selected = []
-    best = 0
-    for _ in range(min(count, len(indices))):
-        selected.append(int(indices[best]))
-        used[best] = True
-        similarity = np.maximum(similarity, sample @ sample[best])
-        best = int(np.argmin(np.where(used, np.inf, similarity)))
-    return selected
-
-
-def _pool(documents, interests, seeds, context, matches, limit, rng):
-    documents = sorted(documents, key=lambda d: d["id"])
-    if not documents:
-        return []
-    parts = [_unit_rows(d["vectors"]) for d in documents]
-    centers = np.stack([v.mean(axis=0) for v in parts])
-    centers /= np.maximum(np.linalg.norm(centers, axis=1, keepdims=True), 1e-12)
-    seed_ids = set(seeds)
-    # Averaging antipodal facets can erase a direction entirely. Treat such a
-    # profile component as missing evidence and keep the document facets intact.
-    references = [(v, w) for v, w in interests if w and np.linalg.norm(v) > 1e-12]
-    for d, center, vectors in zip(documents, centers, parts):
-        if d["id"] in seed_ids:
-            direction = center if np.linalg.norm(center) > 1e-12 else vectors[0]
-            references.append((direction, 1.0))
-
-    scores = np.zeros(len(documents))
-    if references:
-        directions = _unit_rows([v for v, _ in references])
-        weights = np.asarray([w for _, w in references])
-        # Max over a document's parts, separately for every signed interest.
-        starts = np.cumsum([0] + [len(v) for v in parts[:-1]])
-        sims = np.maximum.reduceat(np.concatenate(parts) @ directions.T, starts, axis=0)
-        evidence = np.maximum(sims, 0) * weights
-        pos = weights > 0
-        neg = weights < 0
-        if np.any(pos):
-            scores += 0.6 * evidence[:, pos].max(axis=1)
-            scores += 0.4 * evidence[:, pos].sum(axis=1) / max(1, weights[pos].sum())
-        if np.any(neg):
-            scores += evidence[:, neg].min(axis=1)
-    scores += [_context_score(d["metadata"], context, matches) for d in documents]
+def _pool(
+    documents,
+    interests,
+    context,
+    matches,
+    limit,
+    rng,
+    selection: feed.Selection,
+    indexes,
+    stats,
+):
+    """Score authorized documents, then keep a bounded, fillable shortlist."""
+    options, control = selection.options, selection.control
+    if not documents or control == "no_feed":
+        return [], []
+    adjust = np.zeros(len(documents))
+    if matches:
+        adjust += [_context_score(d["metadata"], context, matches) for d in documents]
     budget = min(len(documents), max(MAX_CANDIDATES, limit))
     order = rng.permutation(len(documents))
-    if np.ptp(scores) < 1e-9:
-        pool = _diverse(order, centers, budget, rng)
-        # A varied slate is useful even when every relevance score is identical.
-        scores[pool] += np.linspace(0.18, 0.0, len(pool))
-    else:
+    if not control and options.prefer_unseen and selection.seen:
+        for i, d in enumerate(documents):
+            seen = selection.seen.get(d["id"])
+            if seen and selection.now - seen[1] <= options.recent_seconds:
+                adjust[i] -= 0.35
+
+    def novel_item(i):
+        if selection.known(documents[i]["id"]):
+            return False
+        matched, best = feed.interest_match(documents[i], selection)
+        return not matched and best is not None
+
+    def shortlist(order, scores):
         order = order[np.argsort(-scores[order], kind="stable")]
-        if len(order) > budget:
-            top = max(1, int(budget * 0.75))
-            pool = list(order[:top]) + _diverse(order[top:], centers, budget - top, rng)
-        else:
-            pool = list(order)
-    return [
+        if not control and len(order) > budget:
+            # Reserve one representative per group before repeats can crowd
+            # out a rare topic. Ties inherit the request's random order.
+            if options.prefer_unseen and (
+                selection.seen or selection.interacted or selection.seeds
+            ):
+                order = sorted(order, key=lambda i: selection.known(documents[i]["id"]))
+            # Keep the highest-ranked new alternatives before taking one
+            # representative per group. Either preference can run out.
+            novel = (i for i in order if novel_item(i))
+            reserved = list(islice(novel, selection.discovery_count(limit)))
+            if options.diverse:
+                leaders = {}
+                for i in [*reserved, *order]:
+                    leaders.setdefault(selection.groups[documents[i]["id"]], i)
+                    if len(leaders) == limit:
+                        break
+                reserved = list(leaders.values()) + reserved
+            order = list(dict.fromkeys([*reserved, *order]))
+        return order[:budget]
+
+    if control in ("popular", "recent", "random"):
+        if control != "random":
+            field = "popularity" if control == "popular" else "published"
+            order = sorted(order, key=lambda i: -(documents[i].get(field) or 0))
+        indices = order[:budget]
+        scores, signals = adjust, {}
+    else:
+        scores, candidates, signals = retrieval.rank_scores(
+            documents, interests, indexes, options, budget, order, adjust, shortlist
+        )
+        indices = shortlist(candidates, scores)
+        stats["rerank_pool"] = len(candidates)
+        stats["scored"] = {name: len(sig.indices) for name, sig in signals.items()}
+    evidence = retrieval.evidence(indices, signals)
+    docs = [documents[i] for i in indices]
+    pool = [
         {
-            "document_id": documents[i]["id"],
-            "document_revision": documents[i]["revision"],
+            "source": control or "prior",
+            "document_id": d["id"],
+            "document_revision": d["revision"],
             "prior": float(scores[i]),
-            "features": _metadata_features(documents[i]["metadata"]),
+            "signals": evidence[i],
+            "features": _metadata_features(d["metadata"]),
         }
-        for i in pool
+        for i, d in zip(indices, docs, strict=True)
     ]
+    return pool, docs
 
 
-def _feature_lines(candidates, shared):
+def _retrieval_features(c):
+    # Log inputs, then derive the same bounded feature namespace at serve/train time.
+    result = []
+    for space, signal in c.get("signals", {}).items():
+        prefix = _feature("space", space)
+        result.extend(
+            [
+                prefix,
+                _feature("source", signal["kind"]),
+                f"{prefix}_sim:{signal['similarity']:.8g}",
+                f"{prefix}_pos:{signal['positive']:.8g}",
+                f"{prefix}_neg:{signal['negative']:.8g}",
+            ]
+        )
+    if c.get("exposures"):
+        result.append(f"seen:{min(1, c['exposures'] / 10):.8g}")
+    if c.get("interests"):
+        result.append(f"coverage:{min(1, len(c['interests']) / 10):.8g}")
+    return sorted(set(result))
+
+
+def _feature_lines(candidates, shared, version=FEATURE_VERSION):
     lines = ["ccb shared |s " + " ".join(shared)]
     for candidate in candidates:
         lines.append(
             f"ccb action |a prior:{candidate['prior']:.8g} |m "
             + " ".join(candidate["features"])
+            + (
+                " |r " + " ".join(_retrieval_features(candidate))
+                if version >= 2
+                else ""
+            )
         )
     return lines
 
 
-@lru_cache(maxsize=1)
-def _bootstrap_bytes():
-    """Train an action-utility prior from generated feature values, independent of users."""
-    ws = Workspace(VW_ARGS)
-    rng = np.random.default_rng(701)
-    try:
-        for _ in range(180):
-            scores = rng.uniform(-1, 2, size=6)
-            candidates = [{"prior": float(v), "features": []} for v in scores]
-            lines = _feature_lines(candidates, [])
-            for pos, action in enumerate(rng.permutation(len(scores))[:4]):
-                cost = (2 - scores[action]) / 3
-                lines.append(
-                    f"ccb slot {action}:{cost:.8g}:{1 / (len(scores) - pos):.8g} |"
-                )
-            ws.learn("\n".join(lines))
-        return _save(ws)
-    finally:
-        ws.finish()
+def _prior_draw(pool, mask, rng):
+    """Start from content directly, with the same exploration mass as trained VW."""
+    best = max(mask, key=lambda i: pool[i]["prior"])
+    choice = int(rng.choice(mask)) if rng.random() < EPSILON else best
+    p = EPSILON / len(mask)
+    top = 1 - EPSILON + p
+    entropy = -top * math.log2(top) - (len(mask) - 1) * p * math.log2(p)
+    return choice, top if choice == best else p, entropy
 
 
 def _save(workspace):
@@ -221,36 +206,81 @@ def _save(workspace):
         return path.read_bytes()
 
 
-def _load(model):
+@lru_cache(maxsize=4)
+def _serving_workspace(model: bytes):
+    from vowpalwabbit import Workspace
+
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder, "policy.vw")
-        path.write_bytes(model if model is not None else _bootstrap_bytes())
+        path.write_bytes(model)
         return Workspace(arg_list=["--quiet", "-i", str(path)])
 
 
-@lru_cache(maxsize=4)
-def _serving_workspace(model):
-    return _load(model)
-
-
-def rank(documents, interests, seeds, context, matches, limit, seed, model=None):
-    """Return VW's sampled ordering and its exact decision-time training record."""
+def rank(
+    documents,
+    interests,
+    seeds,
+    context,
+    matches,
+    limit,
+    seed,
+    model=None,
+    *,
+    decision: feed.Selection | None = None,
+    past=(),
+    indexes=None,
+    feature_version=FEATURE_VERSION,
+):
+    """Return the sampled ordering and its decision-time training record."""
+    if decision is None:
+        # Array-only entry point for small local dense evaluations.
+        documents = sorted((dict(d) for d in documents), key=lambda d: d["id"])
+        references = [(v, w) for v, w in interests if w and np.linalg.norm(v) > 1e-12]
+        for d in documents:
+            block = vectors.Block("dense", list(_unit_rows(d["vectors"])))
+            d["blocks"] = {"dense": block}
+            d["center"] = {"dense": vectors.center(block)}
+            if d["id"] in seeds:
+                references.append((d["center"]["dense"], 1.0))
+        interests = (
+            {
+                "dense": [
+                    (v, w)
+                    for v, (_, w) in zip(
+                        _unit_rows([r for r, _ in references]), references, strict=True
+                    )
+                ]
+            }
+            if references
+            else {}
+        )
+        decision = feed.Selection(
+            feed.clusters(documents, feed.Settings()), seeds=set(seeds)
+        )
+    options, control = decision.options, decision.control
     request_seed = _stable_seed(seed)
-    pool = _pool(
+    rng = np.random.default_rng(request_seed)
+    stats = {}
+    pool, shortlist = _pool(
         documents,
-        interests,
-        seeds,
+        {} if control == "context" else interests,
         context,
         matches,
         limit,
-        np.random.default_rng(request_seed),
+        rng,
+        decision,
+        indexes,
+        stats,
     )
+    feed.annotate(pool, shortlist, decision, past)
     shared = sorted(
         _feature(k, v)
         for k, v in context.items()
         if k in matches and isinstance(v, str)
     )
     audit = {
+        "feature_version": feature_version,
+        "retrieval": stats,
         "model_version": hashlib.sha256(model).hexdigest() if model else PRIOR_VERSION,
         "seed": str(request_seed),
         "candidates": pool,
@@ -260,33 +290,97 @@ def rank(documents, interests, seeds, context, matches, limit, seed, model=None)
     items = []
     if not pool or limit <= 0:
         return items, audit
-    lines = _feature_lines(pool, shared)
-    for slot in range(min(limit, len(pool))):
-        lines.append(f"ccb slot 'seed={request_seed}-{slot} |")
-    with _workspace_lock:
-        draws = _serving_workspace(model).predict("\n".join(lines))
-    for distribution in draws:
-        action, probability = distribution[0]
+    lines = _feature_lines(pool, shared, feature_version) if model else []
+    size = min(limit, len(pool))
+    if not control and options.strict:
+        size = min(size, len({c["cluster"] for c in pool}))
+    remaining = set(range(len(pool)))
+    used = Counter()
+    previous = None
+    pair_scores = feed.pair_scores(shortlist, options)
+    similarities = np.full(len(pool), -np.inf)
+    wanted = decision.discovery_count(size)
+    for pos in range(size):
+        if control:
+            mask, intent = sorted(remaining), "control"
+        else:
+            mask, intent = feed.choose_mask(
+                pool,
+                remaining,
+                used,
+                previous,
+                size - pos,
+                wanted,
+                decision,
+                similarities,
+            )
+        if control and control != "unconstrained":
+            action = mask[0]  # Control pools already have their requested order.
+            probability = 1.0
+            entropy = 0.0
+            mask = [action]
+        elif not model:
+            action, probability, entropy = _prior_draw(pool, mask, rng)
+        else:
+            # VW conditions on the actual preceding choices. Constrain those
+            # slots to their logged actions, then draw once from this mask.
+            slot = f"ccb slot {','.join(map(str, mask))} 'seed={request_seed}-{pos} |"
+            with _workspace_lock:
+                distribution = _serving_workspace(model).predict(
+                    "\n".join([*lines, slot])
+                )[-1]
+            action, probability = distribution[0]
+            probs = np.array([p for _, p in distribution if p > 0])
+            entropy = float(-(probs * np.log2(probs)).sum())
+            lines.append(f"ccb slot {action} |")
+        if action not in mask or not 0 < probability <= 1:
+            raise RuntimeError("Invalid conditional draw")
         chosen = pool[action]
-        items.append(
-            {
-                "document_id": chosen["document_id"],
-                "document_revision": chosen["document_revision"],
-            }
-        )
+        if intent == "discovery":
+            wanted -= 1
+        similarities = np.maximum(similarities, pair_scores(action))
+        previous = chosen["cluster"]
+        used[previous] += 1
+        remaining.remove(action)
+        items.append({k: chosen[k] for k in ("document_id", "document_revision")})
         audit["slots"].append(
             {
                 "document_id": chosen["document_id"],
                 "action_index": int(action),
                 "probability": float(probability),
+                "entropy_bits": max(0.0, entropy),
+                "intent": intent,
+                "support": hex(sum(1 << i for i in mask)),
             }
         )
+    feed.record_distances(
+        audit["slots"], [shortlist[s["action_index"]] for s in audit["slots"]], options
+    )
+    # Retain all decision-time inputs to the versioned VW serializer.
+    for i in remaining:
+        candidate = pool[i]
+        pool[i] = {
+            k: candidate[k]
+            for k in (
+                "document_id",
+                "document_revision",
+                "cluster",
+                "prior",
+                "features",
+                "source",
+            )
+        }
+        for key in ("signals", "exposures", "interests"):
+            if candidate[key]:
+                pool[i][key] = candidate[key]
     return items, audit
 
 
 def _train_record(ws, record):
     audit = record["audit"]
-    lines = _feature_lines(audit["candidates"], audit["shared"])
+    lines = _feature_lines(
+        audit["candidates"], audit["shared"], audit.get("feature_version", 1)
+    )
     for choice, reward in zip(audit["slots"], record["rewards"], strict=True):
         action = choice["action_index"]
         if reward is None:
@@ -295,7 +389,16 @@ def _train_record(ws, record):
             lines.append(f"ccb slot {action} |")
         else:
             cost = (1.0 - reward) / 2
-            lines.append(f"ccb slot {action}:{cost:.8g}:{choice['probability']:.10g} |")
+            support = choice.get("support")
+            mask = ""
+            if support:
+                bits = int(support, 16)
+                mask = " " + ",".join(
+                    str(i) for i in range(len(audit["candidates"])) if bits & (1 << i)
+                )
+            lines.append(
+                f"ccb slot {action}:{cost:.8g}:{choice['probability']:.10g}{mask} |"
+            )
     ws.learn("\n".join(lines))
 
 
@@ -312,7 +415,9 @@ def train_policy(records):
         return None
     if len({r for row in retained for r in row["rewards"] if r is not None}) < 2:
         return None
-    workspace = _load(None)
+    from vowpalwabbit import Workspace
+
+    workspace = Workspace(VW_ARGS)
     try:
         for record in reversed(retained):
             _train_record(workspace, record)

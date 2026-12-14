@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tiny Rec live API
-  version: '1.0.0'
+  version: '2.0.0'
   description: |
     A trusted host service submits documents, declares action semantics, requests
     recommendations, and delivers voluntarily generated events. Its bearer credential
@@ -22,7 +22,7 @@ paths:
         A 200 publishes all searchable parts and the visibility change together.
         On an indexing failure return 503 and keep the last published revision.
         Always enforce current visibility during serving. Validate supplied vectors
-        against a supported space and dimension before publication.
+        against their app-specific space. New spaces register on first successful publication.
       requestBody:
         required: true
         content:
@@ -156,7 +156,8 @@ paths:
         An identical retry is duplicate. Conflicting reuse is rejected. An unmapped
         app action is ignored. $visible is a reserved system action that requires
         an impression token. Every supplied token must match the app, actor, surface,
-        document and decision's pinned policy revision. Tokenless organic actions
+        document and decision's pinned policy revision. A linked event cannot predate
+        its decision. Include fractional seconds. Tokenless organic actions
         may update the actor's profile but receive no decision attribution.
         
         A mapped state action requires state_revision and a boolean event value. True
@@ -307,34 +308,57 @@ components:
           type: array
           minItems: 1
           items:
-            oneOf:
-              - $ref: '#/components/schemas/TextPart'
-              - $ref: '#/components/schemas/VectorPart'
-    TextPart:
-      type: object
-      additionalProperties: false
-      required: [name, text]
-      properties:
-        name:
-          $ref: '#/components/schemas/Id'
-        text:
-          type: string
-          minLength: 1
+            $ref: '#/components/schemas/VectorPart'
     VectorPart:
+      allOf:
+        - $ref: '#/components/schemas/SeedVector'
+        - type: object
+          required: [name]
+    FloatRow:
+      type: array
+      minItems: 1
+      items: {type: number}
+      description: Finite, nonzero row. Dense and multivector rows are normalized.
+    SeedVector:
       type: object
-      additionalProperties: false
-      required: [name, vector, space_id]
+      required: [space_id]
+      description: Each app space fixes one representation and row width. Sparse spaces have an open coordinate range.
       properties:
-        name:
-          $ref: '#/components/schemas/Id'
-        vector:
-          type: array
-          minItems: 1
-          items:
-            type: number
-        space_id:
-          $ref: '#/components/schemas/Id'
-          description: Identifies a compatible embedding space and its dimension.
+        name: {$ref: '#/components/schemas/Id'}
+        space_id: {$ref: '#/components/schemas/Id'}
+      oneOf:
+        - type: object
+          required: [vector]
+          additionalProperties: false
+          properties:
+            name: {}
+            space_id: {}
+            type: {const: dense, default: dense}
+            vector: {$ref: '#/components/schemas/FloatRow'}
+        - type: object
+          required: [type, indices, values]
+          additionalProperties: false
+          properties:
+            name: {}
+            space_id: {}
+            type: {const: sparse}
+            indices:
+              type: array
+              minItems: 1
+              uniqueItems: true
+              items: {type: integer, minimum: 0, maximum: 9223372036854775807}
+            values: {$ref: '#/components/schemas/FloatRow'}
+        - type: object
+          required: [type, vectors]
+          additionalProperties: false
+          properties:
+            name: {}
+            space_id: {}
+            type: {const: multivector}
+            vectors:
+              type: array
+              minItems: 1
+              items: {$ref: '#/components/schemas/FloatRow'}
     PolicyWrite:
       type: object
       additionalProperties: false
@@ -378,6 +402,38 @@ components:
                 type: number
                 exclusiveMinimum: 0
                 maximum: 1
+        feed:
+          type: object
+          additionalProperties: false
+          description: Cluster and discovery constraints applied before sampling each slot.
+          properties:
+            space_weights:
+              type: object
+              description: Select spaces and relative weights. Omit for equal weighting of all comparable spaces.
+              minProperties: 1
+              propertyNames: {$ref: '#/components/schemas/Id'}
+              additionalProperties: {type: number, exclusiveMinimum: 0}
+            retrieval_mode: {type: string, enum: [cascade, exact], default: cascade}
+            diverse: {type: boolean, default: true}
+            strict: {type: boolean, default: false, description: Stop after distinct clusters are exhausted.}
+            prefer_unseen: {type: boolean, default: true}
+            similarity: {type: number, minimum: 0, maximum: 1, default: 0.9}
+            cluster_field: {type: string, minLength: 1, default: cluster}
+            interest_similarity: {type: number, minimum: 0, maximum: 1, default: 0.8}
+            exploration: {type: number, minimum: 0, maximum: 1, default: 0.2}
+            fresh_seconds: {type: integer, minimum: 1, default: 604800}
+            recent_seconds: {type: integer, minimum: 1, default: 604800}
+        experiment:
+          type: object
+          additionalProperties: false
+          required: [id, control_fraction, control, window_seconds]
+          description: Opt-in stable actor randomization. A no_feed control returns zero recommendations.
+          properties:
+            id:
+              $ref: '#/components/schemas/Id'
+            control_fraction: {type: number, exclusiveMinimum: 0, exclusiveMaximum: 1}
+            control: {type: string, enum: [greedy, no_feed, random, recent, popular, context, unconstrained]}
+            window_seconds: {type: integer, minimum: 1}
         objective:
           type: object
           additionalProperties: false
@@ -477,6 +533,14 @@ components:
       properties:
         session_id:
           $ref: '#/components/schemas/Id'
+        history_complete:
+          type: boolean
+          default: false
+          description: Host attests complete prior app visibility history for this actor.
+        seed_vectors:
+          type: array
+          description: Temporary positive examples in existing app spaces. These never grant eligibility.
+          items: {$ref: '#/components/schemas/SeedVector'}
         seed_document_ids:
           type: array
           uniqueItems: true

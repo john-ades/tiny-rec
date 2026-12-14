@@ -190,64 +190,135 @@ def _owner(f, token_visits):
     return None
 
 
-def _label(sample, facts, token_visits, objective, spec, horizon, knowledge):
-    """One linked acquisition per visit, retaining its state at the window end."""
-    cutoff, visit = sample["cutoff"], sample["visit_id"]
-    known = [
-        f
-        for f in facts
-        if f.body["action"] == objective
-        and f.occurred <= horizon
-        and f.received <= knowledge
-    ]
-    if spec["kind"] == "state":
-        prior = [f for f in known if f.occurred <= cutoff]
-        current = max(prior, key=lambda f: f.body["state_revision"], default=None)
-        if current is not None and current.body["value"]:
-            return None  # Already held the target preference at prediction time.
-        held_by = None
-        for f in sorted(
-            (f for f in known if f.occurred > cutoff),
-            key=lambda f: f.body["state_revision"],
-        ):
-            if current and f.body["state_revision"] <= current.body["state_revision"]:
+def objective_facts(conn, scope, policy, as_of):
+    """One identity for outcomes across model training and evaluation.
+
+    State follows its key even if another surface or action undoes it.
+    An outside correction can revoke credit but cannot claim a local visit.
+    """
+    target = policy["objective"]["action"]
+    spec = policy["actions"][target]
+    keys = set()
+    for surface, revision, body in conn.execute(
+        "SELECT surface,revision,body FROM policies WHERE app=?", scope[:1]
+    ):
+        for name, rule in json.loads(body)["actions"].items():
+            if rule["kind"] != spec["kind"]:
                 continue
-            if not f.body["value"]:
-                held_by = None
-            elif not current or not current.body["value"]:
-                held_by = _owner(f, token_visits)
-            current = f
-        if current and current.body["value"] and held_by is None:
+            matches = (
+                rule["key"] == spec["key"]
+                if spec["kind"] == "state"
+                else name == target
+            )
+            if matches:
+                keys.add((surface, revision, name))
+    rows = conn.execute(
+        """SELECT actor,document_id,surface,policy_revision,occurred,received,body,event_id
+           FROM events WHERE app=? AND effective=1 AND occurred<=? AND received<=?
+           ORDER BY occurred,received,event_id""",
+        (scope[0], as_of, as_of),
+    )
+    groups = defaultdict(list)
+    for actor, doc, surface, rev, at, received, raw, eid in rows:
+        body = json.loads(raw)
+        if (surface, rev, body["action"]) not in keys:
+            continue
+        if (surface, rev) != scope[1:]:
+            body.pop("visit_id", None)
+            body.pop("impression_token", None)
+        groups[actor, doc].append(Fact(actor, doc, at, received, body, {}, 0, eid))
+    return groups
+
+
+def acquisitions(
+    facts: list[Fact],
+    kind: str,
+    start: float,
+    end: float,
+    display_token: str | None = None,
+) -> list[Fact] | None:
+    """New actions retained at the window end for one actor and document.
+    A state already held at the start is not an acquisition opportunity.
+    """
+
+    def acquired(f: Fact) -> bool:
+        # A display and its action can be delivered in one batch. Visit
+        # predictions and unrelated events still require a strict time split.
+        return f.occurred > start or (
+            f.occurred == start
+            and display_token is not None
+            and f.body.get("impression_token") == display_token
+        )
+
+    known = [f for f in facts if f.occurred <= end]
+    if kind == "state":
+        held = None
+        prior = max(
+            (f for f in known if not acquired(f)),
+            key=lambda f: f.body["state_revision"],
+            default=None,
+        )
+        if prior and prior.body["value"]:
             return None
-        return int(held_by == visit)
-    if spec["kind"] == "outcome":
+        revision = prior.body["state_revision"] if prior else 0
+        for f in sorted(known, key=lambda f: f.body["state_revision"]):
+            if f.body["state_revision"] > revision:
+                held = (held or f) if f.body["value"] else None
+        return [held] if held else []
+
+    if kind == "outcome":
+        # Keep only the first confirmation of each still-confirmed occurrence.
         occurrences = defaultdict(list)
         for f in known:
             occurrences[f.body["occurrence_id"]].append(f)
-        ambiguous = False
+        known = []
         for records in occurrences.values():
-            latest = max(records, key=lambda f: f.body["occurrence_revision"])
-            confirmed = [f for f in records if f.body["status"] == "confirmed"]
-            if not confirmed or latest.body["status"] != "confirmed":
-                continue
-            origin = min(confirmed, key=lambda f: f.body["occurrence_revision"])
-            if origin.occurred > cutoff:
-                owner = _owner(origin, token_visits)
-                if owner == visit:
-                    return 1
-                ambiguous |= owner is None
-        return None if ambiguous else 0
-    return int(
-        any(f.occurred > cutoff and _owner(f, token_visits) == visit for f in known)
-    )
+            records.sort(key=lambda f: f.body["occurrence_revision"])
+            if records[-1].body["status"] == "confirmed":
+                known.append(
+                    next(f for f in records if f.body["status"] == "confirmed")
+                )
+    return [f for f in known if acquired(f)]
 
 
-def _coverage(conn, app, surface):
+def _label(
+    facts: list[Fact],
+    kind: str,
+    start: float,
+    end: float,
+    owner: str,
+    visits: dict | None = None,
+) -> tuple[int | None, float | None]:
+    """Return credit and acquisition time. Missing evidence is not a negative."""
+
+    def linked(f):
+        return (
+            _owner(f, visits) if visits is not None else f.body.get("impression_token")
+        )
+
+    new = acquisitions(facts, kind, start, end, owner if visits is None else None)
+    if new is None:
+        return None, None
+    at = min((f.occurred for f in new if linked(f) == owner), default=None)
+    if kind != "observation" and at is None and any(linked(f) is None for f in new):
+        return None, None
+    return int(at is not None), at
+
+
+def coverage(conn, app, surface, revision=None):
+    """Merge touching telemetry intervals. Experiment coverage includes organic activity."""
+    if revision is None:
+        rows = conn.execute(
+            "SELECT start,end FROM coverage WHERE app=? AND surface=? ORDER BY start",
+            (app, surface),
+        )
+    else:
+        rows = conn.execute(
+            "SELECT start,end FROM experiment_coverage WHERE app=? AND surface=? AND revision=? ORDER BY start",
+            (app, surface, revision),
+        )
     ranges = []
-    for lo, hi in conn.execute(
-        "SELECT start,end FROM coverage WHERE app=? AND surface=? ORDER BY start",
-        (app, surface),
-    ):
+    for lo, hi in rows:
         if ranges and lo <= ranges[-1][1]:
             ranges[-1] = (ranges[-1][0], max(hi, ranges[-1][1]))
         else:
@@ -255,58 +326,18 @@ def _coverage(conn, app, surface):
     return ranges
 
 
-def _other_objective_facts(conn, scope, policy, as_of):
-    """State keys live across surfaces. A reversal can arrive under a newer policy."""
-    app = scope[0]
-    objective = policy["objective"]["action"]
-    desired = policy["actions"][objective]
-    result = defaultdict(list)
-    if desired["kind"] not in ("state", "outcome"):
-        return result
-    configs = conn.execute(
-        "SELECT surface,revision,body FROM policies WHERE app=? AND NOT (surface=? AND revision=?)",
-        scope,
-    ).fetchall()
-    for other_surface, other_revision, raw in configs:
-        for name, spec in json.loads(raw)["actions"].items():
-            if spec["kind"] != desired["kind"]:
-                continue
-            if desired["kind"] == "state" and spec["key"] != desired["key"]:
-                continue
-            if desired["kind"] == "outcome" and name != objective:
-                continue
-            rows = conn.execute(
-                """SELECT actor,document_id,occurred,received,body,event_id FROM events
-                   WHERE app=? AND surface=? AND policy_revision=? AND effective=1 AND received<=?
-                   AND occurred<=? AND json_extract(body,'$.action')=?""",
-                (app, other_surface, other_revision, as_of, as_of, name),
-            )
-            for actor, doc, occurred, received, body, event_id in rows:
-                event = json.loads(body)
-                event["action"] = objective
-                # Visit IDs can overlap between surfaces; only a change in the
-                # same decision scope earns credit. Revisions still take effect.
-                event.pop("visit_id", None)
-                event.pop("impression_token", None)
-                result[actor, doc].append(
-                    Fact(actor, doc, occurred, received, event, {}, 0, event_id)
-                )
-    return result
-
-
 def _data(conn, scope, as_of):
     policy = _policy(conn, scope)
     objective = policy.get("objective")
     if not objective:
         return [], {}
-    ranges = _coverage(conn, scope[0], scope[1])
+    ranges = coverage(conn, *scope[:2])
     starts = [x[0] for x in ranges]
     complete = []
     counts = {"unknown_coverage": 0, "immature": 0, "ineligible_or_unattributed": 0}
-    extra = _other_objective_facts(conn, scope, policy, as_of)
+    outcomes = objective_facts(conn, scope, policy, as_of)
+    kind = policy["actions"][objective["action"]]["kind"]
     for key, facts in _facts(conn, scope, as_of).items():
-        target = objective["action"]
-        outcomes = [f for f in facts if f.body["action"] == target] + extra.get(key, [])
         samples, owners = _scoped_visits(facts, policy)
         for sample in samples:
             cutoff = sample["cutoff"]
@@ -319,8 +350,9 @@ def _data(conn, scope, as_of):
             if i < 0 or ranges[i][1] < horizon:
                 counts["unknown_coverage"] += 1
                 continue
-            spec = policy["actions"][target]
-            label = _label(sample, outcomes, owners, target, spec, horizon, as_of)
+            label, _ = _label(
+                outcomes[key], kind, cutoff, horizon, sample["visit_id"], owners
+            )
             if label is None:
                 counts["ineligible_or_unattributed"] += 1
                 continue
@@ -357,7 +389,11 @@ def _fit(rows):
     # Inference needs only the frozen coefficients in unscaled feature units.
     return {
         "coef": dict(
-            zip(vectorizer.feature_names_, (model.coef_[0] / scaler.scale_).tolist())
+            zip(
+                vectorizer.feature_names_,
+                (model.coef_[0] / scaler.scale_).tolist(),
+                strict=True,
+            )
         ),
         "intercept": float(model.intercept_[0]),
         "C": model.C,
@@ -497,7 +533,7 @@ def versions(conn, app, surface, policy_revision):
     }
 
 
-def _score(snap, artifact, version):
+def _score(snap, artifact, version, weight):
     result = dict(
         snap,
         version=version or None,
@@ -512,7 +548,8 @@ def _score(snap, artifact, version):
             base_rate=artifact["base_rate"],
             intercept=artifact["model"]["intercept"],
             log_odds_terms=_terms(artifact["model"], snap),
-            contribution=float(np.clip(2 * (p - artifact["base_rate"]), -1, 1)),
+            contribution=weight
+            * float(np.clip(2 * (p - artifact["base_rate"]), -1, 1)),
         )
     return result
 
@@ -522,11 +559,16 @@ def _scores(conn, scope, actor, as_of, version, document=None):
         version = _active_version(conn, scope)
     artifact = _artifact(conn, scope, version)
     policy = _policy(conn, scope)
+    weight = (
+        policy["actions"][policy["objective"]["action"]]["weight"] if artifact else 0
+    )
     results = []
     for facts in _facts(conn, scope, as_of, actor, document).values():
         snapshots, _ = _scoped_visits(facts, policy)
         results.extend(
-            _score(s, artifact, version) for s in snapshots if s["cutoff"] <= as_of
+            _score(s, artifact, version, weight)
+            for s in snapshots
+            if s["cutoff"] <= as_of
         )
     return sorted(results, key=lambda s: (s["cutoff"], s["visit_id"]))
 

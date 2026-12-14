@@ -1,0 +1,31 @@
+{
+  "limit": 5,
+  "documents": {
+    "tomatoes": "How to grow healthy tomato plants in pots on your balcony",
+    "pots": "Growing healthy tomato plants in balcony containers",
+    "soil": "Starting vegetables from seed and improving garden soil with compost",
+    "flowers": "Planting a garden for native bees and butterflies",
+    "pasta": "Cooking fresh pasta with a simple tomato sauce",
+    "bread": "Baking sourdough bread in a home oven",
+    "camera": "Choosing a portrait lens for a digital camera",
+    "exposure": "Learn to balance shutter speed and aperture for portraits",
+    "sky": "Night sky photography with a tripod and long exposures",
+    "portrait": "Taking portrait photographs with a digital camera and a prime lens",
+    "sql": "Indexing SQLite tables to speed up database queries",
+    "indexes": "Make SQLite database queries faster with table indexes",
+    "backups": "Backup and recovery for a local SQLite database",
+    "python": "Reading and writing CSV files using Python",
+    "logs": "How to diagnose a failed software build from CI logs",
+    "city": "A walking tour of postwar architecture"
+  },
+  "judgments": [
+    {"seed":"Starting a balcony vegetable garden in containers","grades":{"tomatoes":3,"pots":3,"soil":3,"flowers":1}},
+    {"seed":"How to take better portrait photographs with my camera","grades":{"portrait":3,"camera":3,"exposure":3,"sky":1}},
+    {"seed":"Optimizing slow SQLite queries with indexes","grades":{"sql":3,"indexes":3,"backups":1}},
+    {"seed":"Italian home cooking and bread baking","grades":{"pasta":3,"bread":3}},
+    {"seed":"Composting soil and attracting pollinators to my garden","grades":{"flowers":3,"soil":3,"tomatoes":1,"pots":1}},
+    {"seed":"Programming in Python and debugging build scripts","grades":{"python":3,"logs":3,"sql":1}},
+    {"seed":"Photography during nighttime walks through city streets","grades":{"sky":3,"exposure":2,"city":2,"camera":1}},
+    {"seed":"Backing up a local database and exporting files","grades":{"backups":3,"sql":1,"indexes":1,"python":2}}
+  ]
+}
