@@ -55,6 +55,34 @@ Reports skip old decisions without inventory evidence for feed metrics and show 
 - **Feedback.** Inspect negative action incidence, delivery status and error counts for completed clock hours, visibility, immature, uncovered, ineligible or ambiguous labels, and accepted event counts. The negative rate counts initial negative actions even if later undone. Outcome attribution uses corrected state and occurrence revisions, visibility, the configured horizon and [coverage](operations.md). Unknown feedback is never an observed loss. A negative or zero objective weight suppresses positive discovery success metrics.
 - **Learning.** The prediction section evaluates frozen logistic versions on mature visits with feature cutoffs after each model's training boundary. With `--train-end`, the evaluator refits earlier prefixes and a probability mapping for fixed contributions on earlier observations only. Later visits measure log loss, Brier loss, average precision (PR summary), reliability bins, expected calibration error and loss reduction versus the training base rate and fixed rule. Prefixes without both classes are skipped. Report the deployed version and user count alongside gains.
 
+## Test retrieval signals
+
+Use a database with a [mapped objective, real displays, token-linked actions and verified coverage](operations.md#learn-which-signals-predict-an-action). Pick a training cutoff `CUT` and a later reporting time `END` before comparing models. Use one app, surface and revision throughout.
+
+```sh
+uv run --locked --group eval python -m evals signals --db "$DB" --app "$APP" \
+  --surface "$SURFACE" --revision "$REV" --train-end "$CUT" --as-of "$END" \
+  --output signals.json --plot signals.png
+```
+
+The command opens a read-only snapshot. It fits VW in memory on mature labels known at `CUT`. It evaluates decisions made strictly after `CUT` with outcomes known by `END`. An earlier decision whose outcome arrived late stays out of both sets. The full model and every comparison use the same test cards. Inspect the training and test counts, `test_unmatched` (no space shared with training) and `test_actors_matched`. An insufficient report has no model scores.
+
+- **Prediction.** Lower log loss and Brier loss are better. `models.signals` is the selected predictor, shared by default. Compare it with the training action rate, a VW logistic fit to the fixed prior alone, the alternative reader model and a shuffled-training-label control. Use `--vw-mode personal` to make the reader-specific model the reference instead.
+- **Signal value.** `without_space` refits after excluding one space at a time for up to eight spaces with the most training examples. The predictor never receives the fused prior. A positive `loss_minus_signals` means the alternative had higher log loss. For example, +0.02 for audio means removing audio hurt prediction by 0.02. Correlated spaces can substitute for each other. The test holds the logged shortlist fixed.
+- **Uncertainty.** `actor_bootstrap_95` gives a paired percentile interval for the loss difference using 500 resamples of whole actors, when there are at least ten test actors. Each card counts equally. `actors_worse_with_signals` counts readers whose mean loss increased with the selected model. Examine sample size, repeated readers, calibration and individual regressions before deciding.
+- **Scope.** Visibility, position and the existing policy influence what gets labeled. The predictors fit observed outcomes without inverse propensity weighting. A better prediction does not establish that showing different cards helps users. Use a [controlled comparison](#measure-incremental-outcomes) to measure that effect.
+
+### Check on historical movie ratings
+
+For a separate offline test, use an authorized copy of [MovieLens Latest Small](../simulations/README.md#optional-research-catalogs) from GroupLens. Pass the original ZIP or the pinned cache file below. No source activity is written to Tiny Rec.
+
+```sh
+uv run --locked --group eval python -m evals ratings --input .tiny-rec/simulations/catalogs/movies \
+  --split validation --output ratings-validation.json --plot ratings-validation.png
+```
+
+The target is at least four stars among movies people actually rated. The global 60th and 80th percentile timestamps divide training, validation and final test. Use `--split test` with fresh output paths after choosing the approach. This refits on the earlier 80%. The latest 20 eligible earlier ratings per person train the model. Genre cosine and decade matches use the reader's previous 20 non-neutral ratings. Community approval is the fraction of earlier ratings for that film reaching four stars, smoothed with two successes and two misses. The prior averages available signals. Histories advance after each timestamp, while the fitted model stays frozen. The archive supplies no Tiny Rec impressions and cannot measure recommendation lift.
+
 ## Measure incremental outcomes
 
 No trial is enabled by default. Add an experiment to a new [surface policy](api.md#diversity-and-discovery) with a nonzero weighted objective. Keep the experiment ID unique to the trial. For example, this optional policy fragment allocates a fifth of enrolled actors to greedy selection.

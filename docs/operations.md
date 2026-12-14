@@ -55,6 +55,33 @@ To restore the previous active version, run the following command.
 rec rollback --db "$DB" --app demo --surface first-feed --revision 1 --model "$MODEL"
 ```
 
+## Learn which signals predict an action
+
+Suppose a feed mixes image similarity, keyword matches and audio similarity. To learn which of these predicts a save, publish them under separate space IDs. Set a [surface objective](api.md#start-the-service) with a nonzero weight and a window for the save. A single combined vector hides the individual contributions from the learner.
+
+1. Report `$visible` with the impression token when the card actually appears. Link the target action to that token. Keep sending corrections and organic activity. State objectives follow a Boolean key across action names and policy revisions. If several rating actions share a key, set [`objective.positive_weight_only`](api.md#start-the-service) to `true` to count only retained positive ratings.
+2. [Record coverage](#train-and-activate-a-model) only for intervals when target events were reliably collected. An undisplayed result, a control decision, an open window or a gap in coverage provides no training label. A covered display with no attributed action by the deadline can supply a negative. The model uses corrected outcomes as known at the training cutoff.
+3. [Check held-out predictions](evaluation.md#test-retrieval-signals) first. Start with the shared model. If the check looks useful, train a candidate using the same scope and cutoff. Replace the variables below with your database, application, surface, revision and cutoff.
+
+```sh
+uv run --locked --no-dev tiny-rec train --db "$DB" --app "$APP" --surface "$SURFACE" \
+  --revision "$REV" --as-of "$CUT" --model vw --vw-mode signals
+```
+
+| VW training mode | What it learns |
+| --- | --- |
+| `ccb` (default) | A conditional bandit using logged actions, masks, signed rewards and selection probabilities |
+| `signals` | A shared logistic predictor of the target action on displayed cards, using each space's presence, similarity, positive and negative affinity, and interactions with configured context |
+| `personal` | The same predictor plus hashed reader-by-space terms. Try this separately when readers return often enough to evaluate it. |
+
+Both predictors use the original decision-time features, including measured zeros. They skip cards without comparable signals and keep the latest 20 usable decisions per actor. Training requires at least 20 retained decisions across 10 actors, with at least five actions and five non-actions. These are minimums for fitting. Check `counts`, `retained` and `train_shortfalls` when the status is `insufficient_data`. With sufficient data, `signals.spaces` counts training examples containing each space. It does not measure importance.
+
+The models share the existing `--model vw` version history. Only [explicit promotion](#train-and-activate-a-model) changes serving. Retrain to include new events or corrections. Keep the service and CLI on compatible builds and roll back signal models before downgrading to a build that only understands CCB. Protect the database and model files as user data. Hashing can produce collisions and provides no anonymity guarantee.
+
+After promotion, host weights still determine the shortlist. The predictor orders candidates within each slot's existing constraints by the predicted action probability minus the training action rate, multiplied by the signed objective weight. A negative objective favors lower probabilities. Candidates with no trained space have neutral utility. Ties use the original content prior, so a request without usable signals keeps the content order and exploration. The selector still draws uniformly from the slot mask 15% of the time and logs the full conditional probability of the selection.
+
+Use `inspect --request-id` to see a scored candidate's `objective_probability` alongside its unchanged `prior`. The slot's `probability` is the chance of selecting that card. These diagnostics stay out of HTTP responses.
+
 ## Upgrading from 0.1
 
 Version 0.2 accepts host-generated vectors. The five HTTP paths and response shapes are unchanged. Remove `encoder=` from calls to `create_app` and move text encoding into your publisher. Identical retries of a committed text payload still work while its revision is current. Changed content needs a higher revision and vectors.
@@ -77,4 +104,4 @@ Check the updated count. A repeated claim has no effect. The command cannot dete
 
 `inspect` records the policy settings, scored spaces, temporary query counts, number of items scored per space, reranking pool size, candidate features and slot evidence. A signal contains the strongest raw part match, the strongest normalized similarity, and separate signed contributions. Absence of a signal differs from a measured zero. These are internal diagnostics and may reveal sensitive preferences.
 
-The VW serializer uses feature version 2 for new models. It includes per-space presence, match strength, signed affinity, retrieval type, exposure and interest coverage alongside the prior and existing metadata. Selected context fields interact with retrieval features. Earlier models use their original feature layout. Training uses recorded evidence and the original conditional probabilities. The document length feature retains historical counts and is zero for new vector-only publications. Compare a newly trained candidate to fixed weights on the same population before promotion.
+The VW conditional bandit uses feature version 2 for new models. It includes per-space presence, match strength, signed affinity, retrieval type, exposure and interest coverage alongside the prior and existing metadata. Selected context fields interact with retrieval features. Earlier models use their original feature layout. Training uses recorded evidence and the original conditional probabilities. The document length feature retains historical counts and is zero for new vector-only publications. Compare a newly trained candidate to fixed weights on the same population before promotion.

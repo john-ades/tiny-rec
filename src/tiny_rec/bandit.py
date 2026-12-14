@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from bisect import bisect_right
 
-from . import learning, ranking
+from . import learning, ranking, signals
 from .store import packed
 
 
@@ -17,7 +17,7 @@ def _active(conn, scope):
     return row[0] if row else 0
 
 
-def _rewards(conn, scope, as_of, *, attribution=None):
+def _rewards(conn, scope, as_of, *, attribution=None, after=None, actor_filter=None):
     app, surface, _revision = scope
     policy = learning._policy(conn, scope)
     objective = policy.get("objective")
@@ -36,23 +36,31 @@ def _rewards(conn, scope, as_of, *, attribution=None):
 
     target = objective["action"]
     spec = policy["actions"][target]
-    by_document = learning.objective_facts(conn, scope, policy, as_of)
+    if not spec["weight"]:
+        counts["zero_weight"] = True
+    by_document = learning.objective_facts(conn, scope, policy, as_of, actor_filter)
     seen = dict(
         conn.execute(
             """SELECT token, MIN(occurred) FROM events
            WHERE app=? AND surface=? AND policy_revision=? AND effective=1
            AND received<=? AND occurred<=? AND json_extract(body,'$.action')='$visible'
-           GROUP BY token""",
-            (*scope, as_of, as_of),
+           AND (? IS NULL OR actor=?) GROUP BY token""",
+            (*scope, as_of, as_of, actor_filter, actor_filter),
         )
     )
     ranges = learning.coverage(conn, app, surface)
     starts = [lo for lo, _ in ranges]
     decisions = conn.execute(
         """SELECT created,actor,response,audit FROM decisions
-           WHERE app=? AND surface=? AND policy_revision=? AND created<=?
-           ORDER BY created,request_id""",
-        (*scope, as_of),
+           WHERE app=? AND surface=? AND policy_revision=? AND created<=? AND created>?
+           AND (? IS NULL OR actor=?) ORDER BY created,request_id""",
+        (
+            *scope,
+            as_of,
+            after if after is not None else -float("inf"),
+            actor_filter,
+            actor_filter,
+        ),
     )
     records = []
     for created, actor, response_json, audit_json in decisions:
@@ -107,14 +115,38 @@ def _rewards(conn, scope, as_of, *, attribution=None):
     return records, counts
 
 
-def train(conn, app, surface, revision, as_of):
+def train(conn, app, surface, revision, as_of, *, mode="ccb"):
     """Store a candidate learned from observed, attributable feedback."""
     scope = (app, surface, revision)
     records, counts = _rewards(conn, scope, as_of)
-    model = ranking.train_policy(records)
     info = {"scope": scope, "as_of": as_of, "counts": counts, "version": None}
-    if model is None:
-        return dict(info, status="insufficient_data")
+    info["mode"] = mode
+    if mode in ("signals", "personal"):
+        rows, retained = signals.examples(records, training=True)
+        info["retained"] = retained
+        missing = signals.shortfalls(retained)
+        if missing:
+            return dict(info, status="insufficient_data", train_shortfalls=missing)
+        policy = learning._policy(conn, scope)
+        objective = policy["objective"]["action"]
+        info["signals"] = {
+            "schema": signals.SCHEMA,
+            "objective": objective,
+            "personal": mode == "personal",
+            "weight": policy["actions"][objective]["weight"],
+            "base_rate": retained["actions"] / retained["examples"],
+            "spaces": signals.support(rows),
+        }
+        with signals.fit(
+            rows, info["signals"]["spaces"], personal=mode == "personal"
+        ) as ws:
+            model = ranking._save(ws)
+    elif mode == "ccb":
+        model = ranking.train_policy(records)
+        if model is None:
+            return dict(info, status="insufficient_data")
+    else:
+        raise ValueError("Unknown VW training mode")
     version = conn.execute(
         """SELECT COALESCE(MAX(version),0)+1 FROM vw_versions
            WHERE app=? AND surface=? AND policy_revision=?""",

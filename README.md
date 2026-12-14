@@ -45,7 +45,9 @@ Open [Simulations](http://127.0.0.1:8765/), choose an app, and create a local ac
 | [Web archive](http://127.0.0.1:8765/#/web) | Office | `office` | Skip / Useful |
 | [Gift shop](http://127.0.0.1:8765/#/retail) | Decor | `heart` | Pass / Want this |
 
-Open an item to see the personalization score it had when recommended. Spend time on the page or rate it, then search again. **Activity** lets you revisit ratings. Change **Preferences** in the account menu to see what shifts for the same search.
+Open an item to see the personalization score it had when recommended. Spend time on the page or rate it, then search again. Change **Preferences** in the account menu to see what shifts for the same search.
+
+**Activity** lets you revisit ratings and see which displayed picks qualify for learning. Each app can [train its first Vowpal Wabbit model](simulations/README.md#learning-from-displays) from new ratings and completed five-minute windows. You review and activate it separately.
 
 For local research, add `--movielens` for films with half-star ratings. A separate news importer accepts licensed EB-NeRD files. See [setup, sources and scoring](simulations/README.md) for both options, the sampled catalogs, and which histories are synthetic. The first launch downloads source data. Keep the cache and account database under `.tiny-rec/simulations/` private.
 
@@ -73,7 +75,7 @@ uv run --locked --group granite python -m examples.granite_embeddings
 
 [IBM Granite Embedding](examples/granite_embeddings.py) is one way to produce dense text vectors. Only the optional example and Granite evaluations retrieve the pinned files on first use. The example prints a ready-to-publish JSON document.
 
-The initial feed combines content, context, exploration and diversity. You can [train and activate Vowpal Wabbit](docs/operations.md) to learn from attributed outcomes. [Vector contract](docs/api.md#vector-spaces-and-queries) · [OpenAPI](src/tiny_rec/openapi.yaml) · [Upgrading from 0.1](docs/operations.md#upgrading-from-01)
+The initial feed combines content, context, exploration and diversity. With real display and action events, [test which signals predict an outcome](docs/evaluation.md#test-retrieval-signals) and optionally [train a Vowpal Wabbit ranker](docs/operations.md#learn-which-signals-predict-an-action). Activation is manual. [Vector contract](docs/api.md#vector-spaces-and-queries) · [OpenAPI](src/tiny_rec/openapi.yaml) · [Upgrading from 0.1](docs/operations.md#upgrading-from-01)
 
 ## Check the results
 

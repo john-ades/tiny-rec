@@ -190,7 +190,7 @@ def _owner(f, token_visits):
     return None
 
 
-def objective_facts(conn, scope, policy, as_of):
+def objective_facts(conn, scope, policy, as_of, actor_filter=None):
     """One identity for outcomes across model training and evaluation.
 
     State follows its key even if another surface or action undoes it.
@@ -198,7 +198,7 @@ def objective_facts(conn, scope, policy, as_of):
     """
     target = policy["objective"]["action"]
     spec = policy["actions"][target]
-    keys = set()
+    weights = {}
     for surface, revision, body in conn.execute(
         "SELECT surface,revision,body FROM policies WHERE app=?", scope[:1]
     ):
@@ -211,18 +211,23 @@ def objective_facts(conn, scope, policy, as_of):
                 else name == target
             )
             if matches:
-                keys.add((surface, revision, name))
+                weights[surface, revision, name] = rule["weight"]
     rows = conn.execute(
         """SELECT actor,document_id,surface,policy_revision,occurred,received,body,event_id
            FROM events WHERE app=? AND effective=1 AND occurred<=? AND received<=?
-           ORDER BY occurred,received,event_id""",
-        (scope[0], as_of, as_of),
+           AND (? IS NULL OR actor=?) ORDER BY occurred,received,event_id""",
+        (scope[0], as_of, as_of, actor_filter, actor_filter),
     )
     groups = defaultdict(list)
     for actor, doc, surface, rev, at, received, raw, eid in rows:
         body = json.loads(raw)
-        if (surface, rev, body["action"]) not in keys:
+        weight = weights.get((surface, rev, body["action"]))
+        if weight is None:
             continue
+        if policy["objective"].get("positive_weight_only"):
+            # Project the state using the event's original rule. A low rating
+            # must revoke a previous high rating, not disappear from history.
+            body["value"] = body["value"] and weight > 0
         if (surface, rev) != scope[1:]:
             body.pop("visit_id", None)
             body.pop("impression_token", None)

@@ -48,12 +48,43 @@ Imported profiles cannot sign in. For a collection without user-level histories,
 
 ## How ranking works
 
-[The host](app.py) uses a private SQLite file and [the in-process Tiny Rec engine](recommender.py). Each simulation has its own app namespace. The browser only gets its own account, display fields and impression tokens. Local demo tables and the event ledger share a transaction. The public Tiny Rec API and wheel stay unchanged.
+[The host](app.py) uses a private SQLite file and [the in-process Tiny Rec engine](recommender.py). Each simulation has its own app namespace. The browser gets its own account, display fields, impression tokens, personal feedback counts and the app’s model status. Local demo tables and the event ledger share a transaction. The simulations run from the checkout and use the same five Tiny Rec operations.
 
-1. The host builds dense item vectors from catalog attributes and a smaller component for shared raters or audiences. Preferences supply one temporary unit vector per checked option on each request.
+1. The host publishes two separate signals. `content-v1` describes catalog attributes. `audience-v1` measures similarity between groups of raters or customers, where available. The initial ranking weights content four times as heavily as audience. Preferences supply one temporary content vector per checked option. Opening and rating items add evidence for both signals.
 2. Discovery requests up to 12 items, excluding explicit dislikes. Search matches all case- and accent-insensitive query terms against catalog fields. Full multiword commands such as `git log` narrow to an exact guide when available. Only matching IDs enter the ranking call. For catalogs larger than 144 items, search returns up to 48 personalized matches and shows the total. Both screens render the returned order and use the same surface, so opening a search result can change your home page.
 3. **Personalization score** is Tiny Rec’s stored content prior for that decision multiplied by 100 and rounded. It ranges from −100 to +100. Zero means no net evidence. This similarity signal does not predict a probability. The score is separate from community ratings. Diversity and exploration also affect order.
 4. The browser reports a card display when at least 35% is in view, a separate open on the detail page, and a read after eight visible seconds. Opens and reads contribute 0.28 and 0.22 once per item per 24-hour evidence window. A display alone has no preference weight.
 5. A rating replaces the implicit contribution until cleared. Recipe stars map to −1, −0.5, 0, 0.65 and 1. Restaurant ratings map to −1, 0 and 1. MovieLens uses half-star steps from 0.5 to 5, with 3 neutral. The other hosts use a pair of labeled buttons with weights −1 and +1. Clearing a rating restores any still-active implicit signal. In **Activity**, the score stays tied to the original decision and a rating edit is organic. No causal outcome is inferred.
+
+## Learning from displays
+
+Use the apps normally. Open **Activity** to see your counts and the app’s model status. The panel updates while decisions are pending. Each app learns independently from its own discovery and search results on the `discover` surface, policy revision 2. Existing accounts keep their choices and history. The first launch updates the catalog and leaves old decisions and ratings under their original policy. Imported histories and old impressions supply no training examples.
+
+A card counts once when it first becomes visible. A new positive rating from that card must still be positive five minutes later. This means 4–5 stars for recipes, 2 for restaurants, at least 3½ stars for movies or the positive button elsewhere. A clear or downgrade within the window can undo credit. A fully observed opportunity without a linked success can supply a negative. A pre-existing like or a new positive from Activity cannot earn credit. These counts describe associations with displayed picks. They cannot establish how many ratings a recommendation caused.
+
+The [local monitor](training.py) checks for completed windows every 15 seconds while the server runs. It only covers saved ratings during observed uptime. Keep the server running through the end of the window. A restart or a gap longer than 45 seconds breaks continuity. Affected windows are left out. No coverage command is needed.
+
+The first shared VW candidate trains automatically once an app has at least **20 usable decisions across 10 accounts**, with at least five positive and five negative examples. Multiple cards on a page can contribute examples to one decision. Only the latest 20 usable decisions per account enter training. A single account can change its recommendations immediately through preferences and feedback. It cannot train the shared model alone.
+
+### Review a candidate
+
+The candidate stays inactive until you promote it. From the checkout, replace `recipes` with the app ID from the URL.
+
+```sh
+DB=.tiny-rec/simulations/simulations.sqlite
+APP=recipes
+uv run --locked tiny-rec versions --model vw --db "$DB" --app "$APP" --surface discover --revision 2
+```
+
+Use the candidate’s `as_of` timestamp for `CUT`. Once there are later completed windows, set `END` to a later cutoff and compare the model with the fixed weights and individual signals.
+
+```sh
+uv run --locked --group eval python -m evals signals --db "$DB" --app "$APP" \
+  --surface discover --revision 2 --train-end "$CUT" --as-of "$END"
+```
+
+The host never replaces the first candidate automatically. To fit another version, use `tiny-rec train` with the same scope, `--model vw` and `--vw-mode signals`. See [held-out checks](../docs/evaluation.md#test-retrieval-signals) and [manual promotion and rollback](../docs/operations.md#train-and-activate-a-model). Keep the default ranking until you have enough independent evidence to justify a change.
+
+## Development
 
 Run `uv run --locked pytest -q tests/test_simulations.py tests/test_catalogs.py` for offline integration tests with made-up inputs. To extend the suite, construct a [Dataset](data.py), register the loader in [sources.py](sources.py), and add [onboarding copy and controls](static/catalogs.js) and [illustrations](static/posters.js). Use a fresh data directory for changed feature layouts or policies.

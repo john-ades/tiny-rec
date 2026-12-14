@@ -63,6 +63,8 @@ api -X PUT "$API/surfaces/reading-guide/policy" --data-binary '{
 }'
 ```
 
+A state objective tracks the Boolean value across every action that writes the same key. For a rating scale, set `"positive_weight_only": true` inside `objective` to count only a held value written by a positive-weight action. A neutral rating, a dislike or a clear revokes it. Each event keeps the weight from its own policy revision. This option changes the training and evaluation target without changing signed preference weights. It defaults to false and can only be enabled for state objectives.
+
 Publish a document using your host's ID and one or more named vector parts. Each successful write returns `{"revision":1}` once all parts are available for serving. The example marks this article `restricted`, the default visibility.
 
 ```sh

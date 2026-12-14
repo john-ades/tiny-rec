@@ -442,6 +442,10 @@ components:
           properties:
             action:
               $ref: '#/components/schemas/Id'
+            positive_weight_only:
+              type: boolean
+              default: false
+              description: For a state objective, only an active value written by a positive-weight action on the same key counts as held. Zero or negative weights revoke it.
             window_seconds:
               type: integer
               minimum: 1

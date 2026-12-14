@@ -69,6 +69,20 @@ def draw(report, command, path):
             ],
             True,
         )
+    elif command in ("signals", "ratings"):
+        panel(
+            a,
+            "Later log loss · lower is better",
+            [(k, v["log_loss"]) for k, v in report.get("models", {}).items()],
+        )
+        panel(
+            b,
+            "Loss change without each space",
+            [
+                (k, v["loss_minus_signals"])
+                for k, v in report.get("without_space", {}).items()
+            ],
+        )
     elif command == "hybrid":
         panel(
             a,

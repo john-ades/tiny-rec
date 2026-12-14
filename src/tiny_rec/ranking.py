@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
@@ -14,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import feed, retrieval, vectors
+from . import feed, retrieval, signals, vectors
 
 PRIOR_VERSION = "hybrid-v1"
 FEATURE_VERSION = 2
@@ -189,9 +190,11 @@ def _feature_lines(candidates, shared, version=FEATURE_VERSION):
     return lines
 
 
-def _prior_draw(pool, mask, rng):
-    """Start from content directly, with the same exploration mass as trained VW."""
-    best = max(mask, key=lambda i: pool[i]["prior"])
+def _epsilon_draw(pool, mask, rng, scores=None):
+    """Sample within the slot mask, resolving equal utilities with the content prior."""
+    best = max(
+        mask, key=lambda i: (scores[i] if scores is not None else 0, pool[i]["prior"])
+    )
     choice = int(rng.choice(mask)) if rng.random() < EPSILON else best
     p = EPSILON / len(mask)
     top = 1 - EPSILON + p
@@ -216,6 +219,10 @@ def _serving_workspace(model: bytes):
         return Workspace(arg_list=["--quiet", "-i", str(path)])
 
 
+# Drop cached VW objects before Python tears down the native extension.
+atexit.register(_serving_workspace.cache_clear)
+
+
 def rank(
     documents,
     interests,
@@ -230,6 +237,8 @@ def rank(
     past=(),
     indexes=None,
     feature_version=FEATURE_VERSION,
+    signal_model=None,
+    actor=None,
 ):
     """Return the sampled ordering and its decision-time training record."""
     if decision is None:
@@ -290,7 +299,18 @@ def rank(
     items = []
     if not pool or limit <= 0:
         return items, audit
-    lines = _feature_lines(pool, shared, feature_version) if model else []
+    scores = None
+    lines = []
+    if signal_model and (not control or control == "unconstrained"):
+        if signal_model["schema"] != signals.SCHEMA or not model or actor is None:
+            raise ValueError("Invalid VW signal model")
+        with _workspace_lock:
+            scores = signals.score_pool(
+                _serving_workspace(model), signal_model, actor, shared, pool
+            )
+        audit["signal_model"] = signal_model["schema"]
+    elif model and not signal_model:
+        lines = _feature_lines(pool, shared, feature_version)
     size = min(limit, len(pool))
     if not control and options.strict:
         size = min(size, len({c["cluster"] for c in pool}))
@@ -319,8 +339,8 @@ def rank(
             probability = 1.0
             entropy = 0.0
             mask = [action]
-        elif not model:
-            action, probability, entropy = _prior_draw(pool, mask, rng)
+        elif not model or scores is not None:
+            action, probability, entropy = _epsilon_draw(pool, mask, rng, scores)
         else:
             # VW conditions on the actual preceding choices. Constrain those
             # slots to their logged actions, then draw once from this mask.
@@ -370,6 +390,8 @@ def rank(
                 "source",
             )
         }
+        if "objective_probability" in candidate:
+            pool[i]["objective_probability"] = candidate["objective_probability"]
         for key in ("signals", "exposures", "interests"):
             if candidate[key]:
                 pool[i][key] = candidate[key]

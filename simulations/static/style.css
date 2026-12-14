@@ -216,3 +216,12 @@ body.movies .ratings .clear {grid-column:1/-1;justify-self:start}
   .brand{white-space:nowrap}
   dl div{max-width:none}
 }
+
+.learning {border:1px solid var(--line);border-radius:16px;padding:18px 22px;margin-bottom:26px;background:#fffefa}
+.learning div,.learning ul {display:flex;align-items:center;flex-wrap:wrap;gap:8px 28px}
+.learning div {justify-content:space-between}
+.learning span {font-size:13px;font-weight:600;background:var(--soft);color:var(--accent);padding:4px 12px;border-radius:30px}
+.learning ul {list-style:none;padding:0;margin:12px 0 8px;font-size:14px;color:var(--muted)}
+.learning b {font-size:20px;font-weight:550;color:var(--ink);margin-right:3px}
+.learning p {font-size:14px}
+@media(max-width:680px){.learning ul{display:grid;grid-template-columns:1fr 1fr}.learning{padding:16px}}

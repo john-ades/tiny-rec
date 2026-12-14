@@ -59,6 +59,11 @@ def main(argv=None):
         model_args(sub)
         if name == "train":
             sub.add_argument("--as-of", type=timestamp)
+            sub.add_argument(
+                "--vw-mode",
+                choices=("ccb", "signals", "personal"),
+                help="VW conditional bandit (default) or shared (signals) or reader-specific (personal) action predictor",
+            )
         if name == "promote":
             sub.add_argument("--version", type=int, required=True)
     coverage = cmds.add_parser(
@@ -109,6 +114,11 @@ def main(argv=None):
             port=args.port,
         )
         return 0
+    if cmd == "train":
+        if args.vw_mode and args.model != "vw":
+            cli.error("--vw-mode requires --model vw")
+        if args.as_of is not None and not -math.inf < args.as_of <= time.time() + 1:
+            cli.error("--as-of must be finite and not in the future")
     initialize(args.db)
     if cmd == "claim-legacy":
         from .vectors import claim_legacy
@@ -186,7 +196,11 @@ def main(argv=None):
         else:
             module = learning if args.model == "logistic" else bandit
             if cmd == "train":
-                result = module.train(db, *key, now)
+                result = (
+                    bandit.train(db, *key, now, mode=args.vw_mode or "ccb")
+                    if args.model == "vw"
+                    else learning.train(db, *key, now)
+                )
             elif cmd == "promote":
                 try:
                     result = {"active": module.promote(db, *key, args.version)}

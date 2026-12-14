@@ -2,16 +2,20 @@
 
 import json
 import sqlite3
+import time
 from contextlib import closing
 from io import BytesIO
+from types import SimpleNamespace
 from uuid import uuid4
 from zipfile import ZipFile
 
 import pytest
 from fastapi.testclient import TestClient
 
-from simulations.app import create_app
+from simulations import recommender, training
+from simulations.app import Event, create_app
 from simulations.data import recipes, restaurants
+from tiny_rec import bandit, engine, store
 
 REC = "/api/recipes"
 REST = "/api/restaurants"
@@ -281,3 +285,237 @@ def test_activity_rating_is_organic_and_checks_ownership(client, tmp_path):
         assert db.execute(
             "SELECT token FROM events WHERE event_id LIKE 'activity/%'"
         ).fetchall() == [(None,)]
+
+
+def test_learning_after_display_and_positive_rating(client, tmp_path):
+    start(client)
+    item = feed(client)[0]
+    ref = {"token": item["token"], "id": item["id"]}
+    post(client, REC + "/event", **ref, action="$visible")
+    post(client, REC + "/event", **ref, action="rate", value=4, revision=1)
+    feed(client)
+    with closing(store.connect(tmp_path / "simulations.sqlite")) as db:
+        policy = engine.get_policy(db, "recipes", "discover")
+        assert policy["objective"] == {
+            "action": "positive",
+            "window_seconds": 300,
+            "positive_weight_only": True,
+        }
+        row = db.execute(
+            "SELECT audit FROM decisions ORDER BY rowid DESC LIMIT 1"
+        ).fetchone()
+        assert set(json.loads(row[0])["retrieval"]["scored"]) == {
+            "content-v1",
+            "audience-v1",
+        }
+        assert bandit.versions(db, "recipes", "discover", 2)["active"] == 0
+
+
+def advance(monitor, monkeypatch, *, gap=False):
+    # Advance only the local monitor. The web app has already committed all events.
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(training, "time", clock)
+    if gap:
+        now += 90
+    for _ in range(22):
+        now += training.INTERVAL
+        monitor.tick()
+    return now
+
+
+def test_only_first_eligible_candidate_is_trained_and_never_activated(
+    client, tmp_path, monkeypatch
+):
+    path = tmp_path / "simulations.sqlite"
+    monitor = training.Monitor(path, ["recipes", "restaurants"])
+    for i in range(10):
+        start(client, name=f"reader{i}")
+        selected = feed(client)[0]
+        ref = {"id": selected["id"], "token": selected["token"]}
+        post(client, REC + "/event", **ref, action="$visible")
+        post(client, REC + "/event", **ref, action="rate", value=5, revision=1)
+        other = next(c for c in feed(client) if c["id"] != selected["id"])
+        post(
+            client,
+            REC + "/event",
+            id=other["id"],
+            token=other["token"],
+            action="$visible",
+        )
+        if i < 9:
+            post(client, REC + "/logout")
+    summary = client.get(REC + "/history").json()["learning"]
+    assert summary["pending"] == 2 and not summary["trained"]
+    advance(monitor, monkeypatch)
+    assert client.get(REC + "/history").json()["learning"] == {
+        "displayed": 2,
+        "pending": 0,
+        "labeled": 2,
+        "positive": 1,
+        "trained": True,
+        "active": 0,
+    }
+    scope = "recipes", "discover", 2
+    with closing(store.connect(path)) as db, db:
+        result = bandit.versions(db, *scope)
+        assert result["active"] == 0 and len(result["versions"]) == 1
+        candidate = result["versions"][0]
+        assert candidate["signals"]["spaces"] == {"content-v1": 20, "audience-v1": 10}
+        assert candidate["retained"]["actions"] == 10
+        assert not bandit.versions(db, "restaurants", "discover", 2)["versions"]
+        bandit.promote(db, *scope, 1)
+    feed(client)
+    with closing(store.connect(path)) as db, db:
+        audit = json.loads(
+            db.execute(
+                "SELECT audit FROM decisions ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()[0]
+        )
+        assert audit["signal_model"] == "signals-v1"
+        assert bandit.rollback(db, *scope) == 0
+
+
+@pytest.mark.parametrize(
+    "value,edit,expected",
+    [(4, None, 1), (1, None, 0), (3, None, 0), (5, 1, 0), (1, 5, None)],
+)
+def test_learning_follows_retained_positive_and_organic_edits(
+    client, tmp_path, monkeypatch, value, edit, expected
+):
+    path = tmp_path / "simulations.sqlite"
+    monitor = training.Monitor(path, ["recipes"])
+    start(client)
+    item = feed(client)[0]
+    ref = {"id": item["id"], "token": item["token"]}
+    for action in ("$visible", "$visible", "open"):
+        post(client, REC + "/event", **ref, action=action)
+    for _ in range(2):
+        post(client, REC + "/event", **ref, action="rate", value=value, revision=1)
+    if edit:
+        post(
+            client,
+            REC + "/event",
+            **ref,
+            action="rate",
+            value=edit,
+            revision=2,
+            from_history=True,
+        )
+    end = advance(monitor, monkeypatch)
+    with closing(store.connect(path)) as db:
+        rows, counts = bandit._rewards(db, ("recipes", "discover", 2), end)
+        assert counts["observed"] == int(expected is not None)
+        assert counts["positive_labels"] == (expected or 0)
+        assert counts["unseen"] == 2
+        if expected is not None:
+            assert rows[0]["rewards"] == [expected, None, None]
+
+
+def test_monitor_stops_writing_once_all_windows_close(client, tmp_path, monkeypatch):
+    path = tmp_path / "simulations.sqlite"
+    monitor = training.Monitor(path, ["recipes", "restaurants"])
+    start(client)
+    item = feed(client)[0]
+    post(client, REC + "/event", id=item["id"], token=item["token"], action="$visible")
+    end = advance(monitor, monkeypatch)
+    with closing(store.connect(path)) as db:
+        [(app, last)] = db.execute("SELECT app,end FROM coverage")
+        assert app == "recipes"
+        assert last < end
+        rows, counts = bandit._rewards(db, ("recipes", "discover", 2), end)
+        assert len(rows) == counts["observed"] == 1
+
+
+def test_gap_is_not_covered(client, tmp_path, monkeypatch):
+    path = tmp_path / "simulations.sqlite"
+    monitor = training.Monitor(path, ["recipes"])
+    start(client)
+    item = feed(client)[0]
+    post(client, REC + "/event", id=item["id"], token=item["token"], action="$visible")
+    monitor.tick()
+    end = advance(monitor, monkeypatch, gap=True)
+    with closing(store.connect(path)) as db:
+        rows, counts = bandit._rewards(db, ("recipes", "discover", 2), end)
+        assert rows == [] and counts["coverage_unknown"] == 1
+
+
+def test_upgrade_preserves_old_tokens_and_does_not_recredit_likes(
+    catalogs, tmp_path, monkeypatch
+):
+    path = tmp_path / "simulations.sqlite"
+    store.initialize(path)
+    core = engine.Engine()
+    app, uid = "recipes", "reader"
+    dataset = catalogs[app]
+    with closing(store.connect(path)) as db, db:
+        engine.write_policy(
+            db,
+            app,
+            "discover",
+            {
+                "revision": 1,
+                "actions": {
+                    "rate-4": {"kind": "state", "key": "rating", "weight": 0.65},
+                    "read": {
+                        "kind": "observation",
+                        "reducer": "presence",
+                        "weight": 0.22,
+                    },
+                },
+            },
+        )
+        core.document(
+            db,
+            app,
+            "1",
+            1,
+            {
+                "revision": 1,
+                "visibility": "public",
+                "parts": [{"space_id": "taste-v1", "name": "taste", "vector": [1, 0]}],
+            },
+        )
+        result = core.recommend(
+            db,
+            app,
+            {
+                "request_id": "old",
+                "actor": recommender.actor(uid),
+                "surface": "discover",
+                "limit": 1,
+                "eligibility": {"mode": "public"},
+            },
+            time.time(),
+        )
+        token = result["items"][0]["impression_token"]
+        like = Event(id="1", token=token, action="rate", value=4, revision=1)
+        recommender.record(db, app, uid, dataset, like)
+        old_score = recommender.item_page(db, app, dataset, uid, token)["score"]
+
+    create_app(tmp_path, catalogs)
+    monitor = training.Monitor(path, [app])
+    with closing(store.connect(path)) as db, db:
+        assert recommender.item_page(db, app, dataset, uid, token)["score"] == old_score
+        # One retry and one late event from a tab still showing the original pick.
+        recommender.record(db, app, uid, dataset, like)
+        read = Event(id="1", token=token, action="read")
+        recommender.record(db, app, uid, dataset, read)
+        assert [
+            row[0]
+            for row in db.execute(
+                "SELECT policy_revision FROM events WHERE token=?", (token,)
+            )
+        ] == [1, 1]
+        account = {"id": uid, "choices": '["Italian"]'}
+        picks = recommender.recommend(core, db, app, dataset, account, "", "new")
+        new = next(i["token"] for i in picks["items"] if i["id"] == "1")
+        for event in [
+            Event(id="1", token=new, action="$visible"),
+            Event(id="1", token=new, action="rate", value=5, revision=2),
+        ]:
+            recommender.record(db, app, uid, dataset, event)
+    end = advance(monitor, monkeypatch)
+    with closing(store.connect(path)) as db:
+        rows, counts = bandit._rewards(db, ("recipes", "discover", 2), end)
+        assert not rows and counts["already_held"] == 1

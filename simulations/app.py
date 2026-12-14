@@ -17,7 +17,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from tiny_rec import engine, store
 
-from . import recommender
+from . import recommender, training
 from .data import Dataset, download
 
 SESSION_SECONDS = 30 * 86400
@@ -55,11 +55,16 @@ def session_key(request, app):
 
 
 def create_app(root: Path, datasets: dict[str, Dataset]):
-    web = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    path = root / "simulations.sqlite"
+    web = FastAPI(
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+        lifespan=training.lifespan(path, datasets),
+    )
     web.add_middleware(
         TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
     )
-    path = root / "simulations.sqlite"
     store.initialize(path)
     core = engine.Engine()
 
@@ -266,7 +271,9 @@ def create_app(root: Path, datasets: dict[str, Dataset]):
     def history(app: str, request: Request):
         with transaction() as db:
             uid = current(db, request, app)["id"]
-            return recommender.history(db, app, uid, catalog(app))
+            result = recommender.history(db, app, uid, catalog(app))
+            result["learning"] = training.progress(db, app, uid)
+            return result
 
     if (root / "photos").exists():
         web.mount("/photos", StaticFiles(directory=root / "photos"))

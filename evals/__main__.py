@@ -58,18 +58,36 @@ def check(report, rules):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     cmds = parser.add_subparsers(dest="command", required=True)
-    for cmd in ("report", "bench", "train-cost", "cases", "hybrid"):
+    for cmd in (
+        "report",
+        "bench",
+        "train-cost",
+        "cases",
+        "hybrid",
+        "signals",
+        "ratings",
+    ):
         sub = cmds.add_parser(cmd)
         sub.add_argument("--output", type=Path)
         sub.add_argument("--plot", type=Path)
         sub.add_argument("--gates", type=Path)
-        if cmd in {"report", "train-cost"}:
+        if cmd in {"report", "train-cost", "signals"}:
             sub.add_argument("--db", type=Path, required=True)
             sub.add_argument("--app", required=True)
             sub.add_argument("--surface", required=True)
             sub.add_argument("--revision", type=int, required=True)
             sub.add_argument("--as-of", type=timestamp, default=time.time())
-        if cmd == "report":
+        if cmd == "signals":
+            sub.add_argument(
+                "--vw-mode", choices=("signals", "personal"), default="signals"
+            )
+            sub.add_argument("--train-end", type=timestamp, required=True)
+        elif cmd == "ratings":
+            sub.add_argument("--input", type=Path, required=True)
+            sub.add_argument(
+                "--split", choices=("validation", "test"), default="validation"
+            )
+        elif cmd == "report":
             sub.add_argument("--since", type=timestamp)
             sub.add_argument("--judgments", type=Path)
             sub.add_argument("--references", type=Path)
@@ -121,6 +139,10 @@ def main(argv=None):
             from .hybrid import run as hybrid_run
 
             report = hybrid_run()
+        elif args.command == "ratings":
+            from .ratings import run as ratings_run
+
+            report = ratings_run(args.input, args.split)
         elif args.command == "cases":
             from .cases import run
 
@@ -134,7 +156,14 @@ def main(argv=None):
             ) as db:
                 db.row_factory = sqlite3.Row
                 db.execute("PRAGMA query_only=ON")
-                if args.command == "report":
+                if args.command == "signals":
+                    from .signals import evaluate as evaluate_signals
+
+                    db.execute("BEGIN")
+                    report = evaluate_signals(
+                        db, scope, args.train_end, args.as_of, mode=args.vw_mode
+                    )
+                elif args.command == "report":
                     from .ledger import evaluate
 
                     if (

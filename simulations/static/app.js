@@ -25,7 +25,7 @@ const esc = (value) =>
     .replaceAll("'", "&#39;");
 const scoreText = (score) => (score > 0 ? "+" + score : String(score).replace("-", "−"));
 let route = 0;
-let observer, timer, noticeTimer;
+let observer, timer, feedbackTimer, noticeTimer;
 $("#help").onclick = () => $("#about").showModal();
 
 async function api(app, path, data) {
@@ -196,7 +196,48 @@ function signal(app, item, action, extra) {
   return api(app, "event", { id: item.id, token: item.token, action, ...extra });
 }
 
-function listing(app, items, query, activity, total) {
+function learningPanel(app, stats) {
+  const positive = {
+    recipes: "4 or 5 stars",
+    restaurants: "2 · Great",
+    movies: "3½ stars or more",
+  }[app] ?? demos[app].ratings[1];
+  const phase = stats.active
+    ? `VW model ${stats.active} active`
+    : stats.trained
+      ? "Model ready for review"
+      : "Collecting feedback";
+  const counts = [
+    ["Displayed", stats.displayed],
+    ["Pending", stats.pending],
+    ["Eligible", stats.labeled],
+    ["Positive", stats.positive],
+  ];
+  return `<section class="learning" aria-label="Recommendation learning">
+    <div><strong>Your feedback</strong><span>${phase}</span></div>
+    <ul>${counts.map(([label, count]) => `<li><b>${count}</b> ${label}</li>`).join("")}</ul>
+    <p>A new rating of <strong>${esc(positive)}</strong> counts as positive if it’s still in place
+    five minutes after the pick first appears. Earlier likes and incomplete windows are excluded.</p>
+  </section>`;
+}
+
+function watchFeedback(app, active, pending) {
+  // Refresh just the counts, without disturbing the reader's scroll or search.
+  feedbackTimer = setTimeout(async () => {
+    if (document.hidden) return watchFeedback(app, active, pending);
+    try {
+      const { learning } = await api(app, "history");
+      if (route !== active) return;
+      $(".learning").outerHTML = learningPanel(app, learning);
+      // One final refresh lets the host finish checking the last window.
+      if (pending || learning.pending) watchFeedback(app, active, learning.pending);
+    } catch (err) {
+      if (route === active) showError(err);
+    }
+  }, 30000);
+}
+
+function listing(app, items, query, activity, total, learning) {
   const demo = demos[app];
   const title = activity ? "Your activity" : query ? "Search results" : "For you";
   const label = activity
@@ -227,6 +268,7 @@ function listing(app, items, query, activity, total) {
     <div class="heading"><h1>${title}</h1>
       ${label ? `<span>${label}</span>` : `<button id="fresh">${icon("refresh")} New picks</button>`}
     </div>
+    ${activity && learning ? learningPanel(app, learning) : ""}
     ${query ? `<a class="back" href="#/${app}">${icon("back")} Back to your picks</a>` : ""}
     ${
       cards
@@ -247,7 +289,10 @@ function listing(app, items, query, activity, total) {
     $(".heading").innerHTML = '<h1 role="status">Searching…</h1>';
     go("/" + app + (q ? "/search/" + encodeURIComponent(q) : ""));
   };
-  if (activity) return;
+  if (activity) {
+    if (learning?.pending) watchFeedback(app, route, learning.pending);
+    return;
+  }
   const visible = new IntersectionObserver(
     (entries) => {
       for (const entry of entries) {
@@ -342,6 +387,7 @@ async function render() {
   observer?.disconnect();
   document.onvisibilitychange = null;
   clearInterval(timer);
+  clearTimeout(feedbackTimer);
   $("#notice").textContent = "";
   const [, app, page, arg, ...rest] = location.hash.split("/");
   try {
@@ -370,7 +416,7 @@ async function render() {
     const result = activity
       ? await api(app, "history")
       : await api(app, "feed", { query, request_id: crypto.randomUUID() });
-    if (route === active) listing(app, result.items, query, activity, result.total);
+    if (route === active) listing(app, result.items, query, activity, result.total, result.learning);
   } catch (err) {
     if (route === active)
       main.innerHTML = `<section class="empty"><h2>${esc(err.message)}</h2><a href="#/">All simulations</a></section>`;

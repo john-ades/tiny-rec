@@ -65,6 +65,16 @@ def write_policy(db, app, surface, body):
             "unknown_objective",
             "Map the objective action before activating this policy.",
         )
+    objective = body.get("objective", {})
+    if (
+        objective.get("positive_weight_only")
+        and actions[objective["action"]]["kind"] != "state"
+    ):
+        raise Failure(
+            400,
+            "invalid_objective",
+            "Only state objectives can filter by positive weight.",
+        )
     if (
         sum(rule["boost"] for rule in body.get("context_matches", {}).values())
         > 1 + 1e-12
@@ -249,7 +259,7 @@ class Engine:
             cached = self.cache.get(app)
             if cached and cached.generation == generation:
                 return cached
-            docs: dict[str,dict] = {}
+            docs: dict[str, dict] = {}
             spaces = {}
             for r in db.execute(
                 """SELECT d.*,p.created AS published FROM documents d LEFT JOIN published p USING(app,id)
@@ -425,6 +435,7 @@ class Engine:
             (app, surface, policy["revision"]),
         ).fetchone()
         seed = int(digest([app, actor, body["request_id"]])[:8], 16)
+        diagnostics = json.loads(active["diagnostics"]) if active else {}
         prepared = time.perf_counter()
         selected, audit = ranking.rank(
             docs,
@@ -438,9 +449,11 @@ class Engine:
             decision=selection,
             past=past,
             indexes=snapshot.indexes,
-            feature_version=json.loads(active["diagnostics"]).get("feature_version", 1)
+            feature_version=diagnostics.get("feature_version", 1)
             if active
             else ranking.FEATURE_VERSION,
+            signal_model=diagnostics.get("signals"),
+            actor=actor,
         )
         ranked = time.perf_counter()
         audit["feed"] = info

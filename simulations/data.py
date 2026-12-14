@@ -49,15 +49,24 @@ class Dataset:
             self.items[doc]["features"].update(
                 {k: v / scale for k, v in signals.items()}
             )
-        self.vocabulary = sorted(
-            {k for item in self.items.values() for k in item["features"]}
-        )
+        keys = sorted({k for item in self.items.values() for k in item["features"]})
+        self.audience = [k for k in keys if k.startswith(("rater/", "audience/"))]
+        self.content = [k for k in keys if not k.startswith(("rater/", "audience/"))]
 
     def vector(self, features):
         return {
-            "space_id": "taste-v1",
-            "vector": [features.get(k, 0) for k in self.vocabulary],
+            "space_id": "content-v1",
+            "vector": [features.get(k, 0) for k in self.content],
         }
+
+    def parts(self, features):
+        parts = [{"name": "content", **self.vector(features)}]
+        audience = [features.get(k, 0) for k in self.audience]
+        if any(audience):
+            parts.append(
+                {"name": "audience", "space_id": "audience-v1", "vector": audience}
+            )
+        return parts
 
     def matches(self, query):
         terms = words(query)

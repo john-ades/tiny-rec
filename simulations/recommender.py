@@ -11,17 +11,19 @@ from tiny_rec import engine
 from .data import Dataset
 
 SURFACE = "discover"
+REVISION = 2
+WINDOW = 300
 
 
 def actor(uid):
     return {"kind": "user", "id": uid}
 
 
-def deliver(db, app, uid, event):
+def deliver(db, app, uid, event, revision=REVISION):
     batch = {
         "actor": actor(uid),
         "surface": SURFACE,
-        "policy_revision": 1,
+        "policy_revision": revision,
         "events": [event],
     }
     result = engine.ingest(db, app, batch, ["events"], time.time())["results"][0]
@@ -35,6 +37,9 @@ def publish(core, db, app, dataset: Dataset):
         "read": {"kind": "observation", "reducer": "presence", "weight": 0.22},
         "clear": {"kind": "state", "key": "rating", "weight": 0},
     }
+    # State objectives follow their key across actions, including v1 ratings.
+    # This alias defines the utility of a win. No second rating event is sent.
+    actions["positive"] = {"kind": "state", "key": "rating", "weight": 1}
     for value, weight in dataset.weights.items():
         actions[f"rate-{value:g}"] = {
             "kind": "state",
@@ -48,24 +53,31 @@ def publish(core, db, app, dataset: Dataset):
         app,
         SURFACE,
         {
-            "revision": 1,
+            "revision": REVISION,
             "actions": actions,
+            "objective": {
+                "action": "positive",
+                "window_seconds": WINDOW,
+                "positive_weight_only": True,
+            },
             "feed": {
                 "prefer_unseen": False,
+                "space_weights": {"content-v1": 4, "audience-v1": 1},
                 "interest_similarity": 0.38,
                 "exploration": 0.15,
             },
         },
     )
+    revision = dataset.document_revision + 1
     for doc, item in dataset.items.items():
         body = {
-            "revision": dataset.document_revision,
+            "revision": revision,
             "visibility": "public",
-            "parts": [{"name": "taste", **dataset.vector(item["features"])}],
+            "parts": dataset.parts(item["features"]),
         }
         if item.get("group"):
             body["metadata"] = {"cluster": item["group"]}
-        core.document(db, app, doc, dataset.document_revision, body)
+        core.document(db, app, doc, revision, body)
 
     # Import once in the same transaction. No invented displays, dates or tokens.
     if not db.execute("SELECT 1 FROM imports WHERE app=?", (app,)).fetchone():
@@ -193,6 +205,14 @@ def record(db, app, uid, dataset, event):
     doc = event.id
     if doc not in dataset.items:
         raise HTTPException(404, "Unknown item.")
+    impression = db.execute(
+        """SELECT policy_revision FROM impressions WHERE app=? AND actor=?
+           AND document_id=? AND surface=? AND token=?""",
+        (app, "user:" + uid, doc, SURFACE, event.token),
+    ).fetchone()
+    if not impression:
+        raise HTTPException(409, "invalid_attribution")
+    revision = impression["policy_revision"]
     data = {"document_id": doc, "impression_token": event.token, "action": action}
     event_id = f"{event.token}/{action}"
     if action == "rate":
@@ -222,13 +242,18 @@ def record(db, app, uid, dataset, event):
     # Reuse the immutable timestamp on retries. Engine checks payload identity,
     # token ownership, document binding and monotonic state revisions.
     old = db.execute(
-        "SELECT body FROM events WHERE app=? AND event_id=?", (app, event_id)
+        "SELECT body,policy_revision FROM events WHERE app=? AND event_id=?",
+        (app, event_id),
     ).fetchone()
     data["event_id"] = event_id
     data["occurred_at"] = (
         json.loads(old["body"])["occurred_at"] if old else datetime.now(UTC).isoformat()
     )
-    deliver(db, app, uid, data)
+    # Keep retries and late feedback on the original policy. Activity is
+    # organic and has no impression to pin its policy to.
+    if event.from_history and action == "rate":
+        revision = old["policy_revision"] if old else REVISION
+    deliver(db, app, uid, data, revision)
     return current_rating(db, app, uid, doc, dataset)
 
 

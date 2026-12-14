@@ -92,6 +92,20 @@ def api(tmp_path):
     return c, path, now, policy, req, env, event
 
 
+def test_positive_weight_filter_requires_state(api):
+    c, _, _, policy, *_ = api
+    url = "/v1/surfaces/home/policy"
+    target = {**policy["objective"], "positive_weight_only": True}
+    for action in ("import", "open", "save"):
+        body = {**policy, "revision": 2, "objective": {**target, "action": action}}
+        result = c.put(url, json=body)
+        if action == "save":
+            assert result.status_code == 200
+        else:
+            assert result.status_code == 400
+            assert result.json()["code"] == "invalid_objective"
+
+
 def test_contract_and_replay(api):
     c, _, _, _, req, env, event = api
     response = c.post("/v1/recommend", json=req).json()
