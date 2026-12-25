@@ -7,6 +7,7 @@ import numpy as np
 
 from . import learning, rollout
 from .comparison import effect
+from .store import loads
 
 MIN_P95_BUDGET_MS = 38.0
 
@@ -73,7 +74,7 @@ def assess(db, scope, trial, policy, now):
         start, arm = assignments[actor]
         if not start <= created <= start + trial["horizon"]:
             continue
-        audit = json.loads(raw)
+        audit = loads(raw)
         info = audit["feed"]
         if info.get("strategy") != "dense":
             continue

@@ -126,11 +126,13 @@ def _compress_positives(
         db.execute(
             """SELECT document_id, MAX(occurred) FROM events
                WHERE app=? AND actor=? AND effective=1 AND occurred<=? AND received<=?
+               AND json_extract(body,'$.action')!='$visible'
                GROUP BY document_id""",
             (app, actor, now, now),
         )
     )
     half_life = 7 * 86400.0
+    anchor = min(now, max((last_at.get(k) or now) for k in pos_weights))
     ordered = sorted(
         pos_weights.items(),
         key=lambda kv: (-(last_at.get(kv[0]) or 0.0), -kv[1], kv[0]),
@@ -138,7 +140,7 @@ def _compress_positives(
     kept = {}
     older = []
     for doc_id, w in ordered:
-        age = max(0.0, now - (last_at.get(doc_id) or now))
+        age = max(0.0, anchor - (last_at.get(doc_id) or anchor))
         if len(kept) < recent_keep and age <= EVIDENCE_WINDOW:
             kept[doc_id] = w
         else:
@@ -148,7 +150,7 @@ def _compress_positives(
     clusters: list[list[tuple[str, float]]] = []
     reps: list[dict] = []
     for doc_id, w in older:
-        age = max(0.0, now - (last_at.get(doc_id) or now))
+        age = max(0.0, anchor - (last_at.get(doc_id) or anchor))
         decayed = w * (
             1.0
             if age <= EVIDENCE_WINDOW
@@ -300,11 +302,10 @@ class Engine:
                     "Encode text in the host and publish vector parts at a higher revision.",
                 )
             blob, layout = vectors.encode(validated(db, app, parts, register=True))
-            if old is None:
-                db.execute(
-                    "INSERT OR IGNORE INTO published VALUES (?,?,?)",
-                    (app, doc, time.time() if now is None else now),
-                )
+            db.execute(
+                "INSERT OR IGNORE INTO published VALUES (?,?,?)",
+                (app, doc, time.time() if now is None else now),
+            )
         db.execute(
             """INSERT OR REPLACE INTO documents (app,id,revision,fingerprint,body,vectors,length,vector_layout) VALUES (?,?,?,?,?,?,?,?)""",
             (
@@ -433,7 +434,8 @@ class Engine:
         control = exp["control"] if exp and exp["arm"] == "control" else None
         # A public topic card may seed a feed even when the host only wants to
         # display articles. Restricted source vectors require current authorization.
-        source_ids = eligible if allowed is public else (allowed | public) - hidden
+        # Hidden items stay out of eligible displays while keeping signed affinity.
+        source_ids = public if allowed is public else (allowed | public)
         interests = defaultdict(list)
 
         def add(blocks, weight, centers=None):
@@ -451,8 +453,15 @@ class Engine:
             k: w for k, w in weights.items() if w > 0 and k in source_ids
         }
         if len(pos_sources) > 6:
+            compress_weights = options.space_weights
+            if not compress_weights and routing.dense_default(
+                db, app, surface, policy.get("feed", {})
+            ):
+                compress_weights = {
+                    s: 1.0 for s, (kind, _) in snapshot.spaces.items() if kind == "dense"
+                } or None
             pos_sources = _compress_positives(
-                db, app, actor, now, catalog, pos_sources, options.space_weights
+                db, app, actor, now, catalog, pos_sources, compress_weights
             )
             effective_weights = {
                 **{k: w for k, w in weights.items() if w <= 0},

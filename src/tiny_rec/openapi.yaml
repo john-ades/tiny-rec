@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Tiny Rec live API
-  version: '2.0.0'
+  version: '1.0.0'
   description: |
     A trusted host service submits documents, declares action semantics, requests
     recommendations, and delivers voluntarily generated events. Its bearer credential
@@ -566,6 +566,7 @@ components:
         limit:
           type: integer
           minimum: 1
+          maximum: 1000
         eligibility:
           $ref: '#/components/schemas/Eligibility'
         context:

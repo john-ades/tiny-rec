@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - name: Install Python 3.11 and locked dependencies
+        run: uv sync --locked --group dev --group eval --python 3.11
+      - name: Lint and typecheck
+        run: |
+          uvx ruff check src evals examples simulations tests
+          uvx ty check src evals examples simulations tests
+      - name: Run test suite
+        run: uv run --locked --group eval pytest -q
+      - name: Run offline examples and benchmark check
+        run: |
+          env -u TINY_REC_TOKEN uv run --locked python examples/first_feed.py
+          uv run --locked python -m examples.hybrid_search
+          uv run --locked python -m examples.multimodal_feed
+          uv run --locked python -m examples.multivector_search
+          uv run --locked python -m examples.query_vectors
+          uv run --locked python -m examples.sparse_search
+          uv run --locked --group eval python -m evals bench --documents 200 --requests 20 --limit 5 --output /tmp/ci-bench.json
+      - name: Build and verify isolated wheel and sdist
+        run: |
+          uv build --out-dir /tmp/tiny-rec-dist
+          uv venv --python 3.11 /tmp/tiny-rec-wheel
+          uv pip install --python /tmp/tiny-rec-wheel/bin/python /tmp/tiny-rec-dist/*.whl pytest httpx
+          /tmp/tiny-rec-wheel/bin/tiny-rec --version
+          /tmp/tiny-rec-wheel/bin/tiny-rec --help > /dev/null
+          /tmp/tiny-rec-wheel/bin/python -m pytest -q tests/test_api.py tests/test_hybrid.py tests/test_ranking.py tests/test_quality_improvements.py

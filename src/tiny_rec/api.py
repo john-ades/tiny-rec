@@ -1,5 +1,7 @@
 """HTTP contract and authentication for a trusted application backend."""
 
+import json
+import sqlite3
 import time
 from functools import lru_cache
 from importlib.resources import files
@@ -14,6 +16,8 @@ from . import adaptive, engine
 from .store import connect, initialize, packed
 
 CONTRACT = yaml.safe_load(files("tiny_rec").joinpath("openapi.yaml").read_text())
+VALID_SCOPES = frozenset({"catalog", "policy", "recommend", "events", "outcomes"})
+MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
 @lru_cache
@@ -25,7 +29,38 @@ def validator(name):
     )
 
 
-def create_app(db_path, credentials, clock=None):
+def _normalize_credentials(credentials):
+    if not isinstance(credentials, dict) or not credentials:
+        raise ValueError("Credentials must be a nonempty mapping of bearer tokens.")
+    normalized = {}
+    for token, entry in credentials.items():
+        if (
+            not isinstance(token, str)
+            or not token
+            or any(c.isspace() for c in token)
+            or not isinstance(entry, dict)
+        ):
+            raise ValueError(
+                "Each credential token must be a non-whitespace string mapping to an object."
+            )
+        app_id = entry.get("app")
+        scopes = entry.get("scopes")
+        if not isinstance(app_id, str) or not app_id:
+            raise ValueError("Each credential must specify a nonempty string 'app'.")
+        if not isinstance(scopes, (list, tuple, set, frozenset)) or any(
+            not isinstance(s, str) or s not in VALID_SCOPES for s in scopes
+        ):
+            raise ValueError(
+                f"Credential scopes for app '{app_id}' must be a list from {sorted(VALID_SCOPES)}."
+            )
+        normalized[token] = {"app": app_id, "scopes": frozenset(scopes)}
+    return normalized
+
+
+def create_app(db_path, credentials, clock=None, *, max_body_bytes=MAX_BODY_BYTES):
+    if max_body_bytes <= 0:
+        raise ValueError("max_body_bytes must be positive.")
+    auth_table = _normalize_credentials(credentials)
     initialize(db_path)
     core = engine.Engine()
     now = clock or time.time
@@ -41,7 +76,7 @@ def create_app(db_path, credentials, clock=None):
 
     def authenticate(req, scope):
         prefix, _, token = req.headers.get("authorization", "").partition(" ")
-        auth = credentials.get(token) if prefix.lower() == "bearer" and token else None
+        auth = auth_table.get(token) if prefix.lower() == "bearer" and token else None
         if not auth:
             raise engine.Failure(
                 401, "unauthenticated", "A valid application credential is required."
@@ -54,9 +89,32 @@ def create_app(db_path, credentials, clock=None):
             )
         return auth
 
-    async def payload(req, schema):
+    async def read_raw(req: Request) -> bytes:
+        cl = req.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > max_body_bytes:
+                    raise engine.Failure(
+                        400,
+                        "payload_too_large",
+                        f"Request body exceeds {max_body_bytes} bytes.",
+                    )
+            except ValueError:
+                pass
+        chunks = bytearray()
+        async for chunk in req.stream():
+            chunks.extend(chunk)
+            if len(chunks) > max_body_bytes:
+                raise engine.Failure(
+                    400,
+                    "payload_too_large",
+                    f"Request body exceeds {max_body_bytes} bytes.",
+                )
+        return bytes(chunks)
+
+    def parse_payload(raw: bytes, schema: str):
         try:
-            data = await req.json()
+            data = json.loads(raw)
             packed(data)  # reject nonfinite or overflowed JSON numbers
         except (ValueError, UnicodeError, OverflowError):
             raise engine.Failure(
@@ -81,21 +139,42 @@ def create_app(db_path, credentials, clock=None):
         return data
 
     def tx(fn, *args):
-        db = connect(db_path)
+        try:
+            db = connect(db_path)
+        except sqlite3.OperationalError:
+            raise engine.Failure(
+                503,
+                "unavailable",
+                "Storage is temporarily unavailable; preserve IDs on retry.",
+            ) from None
         try:
             with db:
                 db.execute("BEGIN IMMEDIATE")
                 return fn(db, *args)
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" in msg or "busy" in msg:
+                raise engine.Failure(
+                    503,
+                    "unavailable",
+                    "Storage is temporarily busy; preserve IDs on retry.",
+                ) from None
+            raise
         finally:
             db.close()
 
     @api.put("/v1/documents/{document_id}")
     async def document(document_id: str, request: Request):
         auth = authenticate(request, "catalog")
-        b = await payload(request, "DocumentWrite")
-        return await run_in_threadpool(
-            tx, core.document, auth["app"], document_id, b["revision"], b, now()
-        )
+        raw = await read_raw(request)
+
+        def run():
+            b = parse_payload(raw, "DocumentWrite")
+            return tx(
+                core.document, auth["app"], document_id, b["revision"], b, now()
+            )
+
+        return await run_in_threadpool(run)
 
     @api.delete("/v1/documents/{document_id}")
     async def withdraw(document_id: str, request: Request):
@@ -115,21 +194,34 @@ def create_app(db_path, credentials, clock=None):
     @api.put("/v1/surfaces/{surface}/policy")
     async def policy(surface: str, request: Request):
         auth = authenticate(request, "policy")
-        b = await payload(request, "PolicyWrite")
-        return await run_in_threadpool(tx, engine.write_policy, auth["app"], surface, b)
+        raw = await read_raw(request)
+
+        def run():
+            b = parse_payload(raw, "PolicyWrite")
+            return tx(engine.write_policy, auth["app"], surface, b)
+
+        return await run_in_threadpool(run)
 
     @api.post("/v1/recommend")
     async def recommend(request: Request):
         auth = authenticate(request, "recommend")
-        b = await payload(request, "RecommendRequest")
-        return await run_in_threadpool(tx, core.recommend, auth["app"], b, now())
+        raw = await read_raw(request)
+
+        def run():
+            b = parse_payload(raw, "RecommendRequest")
+            return tx(core.recommend, auth["app"], b, now())
+
+        return await run_in_threadpool(run)
 
     @api.post("/v1/events")
     async def events(request: Request):
         auth = authenticate(request, "events")
-        b = await payload(request, "EventBatch")
-        return await run_in_threadpool(
-            tx, engine.ingest, auth["app"], b, auth["scopes"], now()
-        )
+        raw = await read_raw(request)
+
+        def run():
+            b = parse_payload(raw, "EventBatch")
+            return tx(engine.ingest, auth["app"], b, auth["scopes"], now())
+
+        return await run_in_threadpool(run)
 
     return api

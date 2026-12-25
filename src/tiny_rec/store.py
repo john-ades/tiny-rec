@@ -3,11 +3,18 @@
 import hashlib
 import json
 import sqlite3
+import zlib
 from pathlib import Path
 
 
 def packed(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def loads(raw):
+    if isinstance(raw, (bytes, bytearray, memoryview)):
+        return json.loads(zlib.decompress(raw))
+    return json.loads(raw)
 
 
 def digest(obj):
@@ -18,6 +25,8 @@ def connect(path):
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA busy_timeout=30000")
+    db.execute("PRAGMA synchronous=NORMAL")
     return db
 
 

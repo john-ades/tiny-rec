@@ -5,7 +5,7 @@ import zlib
 from collections import Counter, defaultdict
 from functools import lru_cache
 
-from tiny_rec import bandit, learning
+from tiny_rec import bandit, learning, store
 
 from . import causal, models
 from .cohorts import Trajectories
@@ -134,7 +134,7 @@ def evaluate(
         ):
             r = dict(row)
             r["response"] = json.loads(r["response"])
-            r["audit"] = json.loads(r["audit"])
+            r["audit"] = store.loads(r["audit"])
             yield r
 
     @lru_cache(maxsize=8)

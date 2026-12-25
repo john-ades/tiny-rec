@@ -132,11 +132,22 @@ For manually trained models, the configured prior still determines the shortlist
 
 Use `inspect --request-id` to see a scored candidate's `objective_probability` alongside its unchanged `prior`. The slot's `probability` is the chance of selecting that card. These diagnostics stay out of HTTP responses.
 
+## Prune and compact ledger history
+
+Each `/v1/recommend` decision records an audit snapshot and impression tokens. On long-running deployments, periodically prune matured historical decisions and unreferenced inventory snapshots, and optionally compress retained decision audits with `zlib`:
+
+```sh
+rec prune --db "$DB" --retention-days 30 --compact-audits --dry-run
+rec prune --db "$DB" --retention-days 30 --compact-audits
+```
+
+`prune` requires a retention horizon of at least 24 hours and automatically protects decisions still inside the 24-hour idempotency replay window, an open surface `objective` or `experiment` horizon, or a currently running adaptive trial. Compacted audits remain readable to `inspect`, `train`, adaptive validation and offline `evals`. Add `--vacuum` during a maintenance window to checkpoint the WAL and reclaim free SQLite pages on disk.
+
 ## Upgrading from 0.1
 
-Version 0.2 accepts host-generated vectors. The five HTTP paths and response shapes are unchanged. Remove `encoder=` from calls to `create_app` and move text encoding into your publisher. Identical retries of a committed text payload still work while its revision is current. Changed content needs a higher revision and vectors.
+Version 1.0 (and 0.2) accepts host-generated vectors. The five HTTP paths and response shapes are unchanged. Remove `encoder=` from calls to `create_app` and move text encoding into your publisher. Identical retries of a committed text payload still work while its revision is current. Changed content needs a higher revision and vectors.
 
-1. Stop old writers. Keep a consistent SQLite backup and the previous package. Rehearse on a copy. Opening a database with 0.2 adds a vector layout column and an app-scoped space registry. Do not run 0.1 and 0.2 against the same file.
+1. Stop old writers. Keep a consistent SQLite backup and the previous package. Rehearse on a copy. Opening a database with 1.0 adds a vector layout column and an app-scoped space registry. Do not run 0.1 and 1.0 against the same file.
 2. Existing 384-dimensional vectors are readable in the isolated `__tiny_rec_legacy_384__` space. This reserved name cannot be supplied by publishers or query vectors. Old items continue to match each other via seed IDs and feedback. They won't match new host spaces until you identify or replace them.
 3. If you know **all** unidentified items in one app share the exact same preprocessing and model, explicitly assign that verified ID. This changes no vector bytes or historical decisions. Otherwise republish each item with a higher revision from the original host data. The compact database may not contain original text.
 4. Verify decisions, exposures and model versions before resuming traffic. Use a new policy revision for changed model combinations or experiments. To revert the database format, restore the backup alongside the old package. Account for writes since that backup before reverting.

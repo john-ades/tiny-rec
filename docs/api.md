@@ -4,7 +4,7 @@ Tiny Rec serves trusted application backends. The bearer token selects the app n
 
 ## Start the service
 
-From a checkout, use uv with Python 3.11. The installed service starts offline. Your backend supplies vectors for each item. For existing deployments, read the [upgrade notes](operations.md#upgrading-from-01) before starting 0.2.
+From a checkout, use uv with Python 3.11 (or build the repository `Dockerfile` to run inside an isolated Python 3.11 container). The installed service starts offline. Your backend supplies vectors for each item. For existing 0.1 deployments, read the [upgrade notes](operations.md#upgrading-from-01) before starting 1.0.
 
 ```sh
 uv sync --locked --no-dev --python 3.11
@@ -158,7 +158,7 @@ FEED=$(api -X POST "$API/recommend" --data-binary "$REQUEST")
 printf '%s\n' "$FEED" | jq .
 ```
 
-The response contains up to `limit` items, best first. Render the document for each returned ID. Retain the decision's policy revision and each displayed item's impression token so later feedback can be attributed to the correct decision. IDs, tokens, and revision numbers below illustrate the response shape.
+The response contains up to `limit` items (`1` through `1000`), best first. Request JSON bodies default to a 16 MiB limit. Render the document for each returned ID. Retain the decision's policy revision and each displayed item's impression token so later feedback can be attributed to the correct decision. IDs, tokens, and revision numbers below illustrate the response shape.
 
 ```json
 {

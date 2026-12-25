@@ -6,7 +6,7 @@ import json
 from bisect import bisect_right
 
 from . import learning, ranking, rollout, signals
-from .store import packed
+from .store import loads, packed
 
 
 def _active(conn, scope):
@@ -65,7 +65,7 @@ def _rewards(conn, scope, as_of, *, attribution=None, after=None, actor_filter=N
     records = []
     for created, actor, response_json, audit_json in decisions:
         counts["decisions"] += 1
-        response, audit = json.loads(response_json), json.loads(audit_json)
+        response, audit = json.loads(response_json), loads(audit_json)
         test = audit.get("feed", {}).get("experiment")
         trial = audit.get("feed", {}).get("trial", {})
         if attribution is None and (

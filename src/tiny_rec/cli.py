@@ -10,7 +10,8 @@ from contextlib import closing
 from datetime import datetime
 from pathlib import Path
 
-from .store import connect, initialize
+from . import __version__
+from .store import connect, initialize, loads
 
 
 def timestamp(value):
@@ -37,6 +38,7 @@ def model_args(p):
 
 def main(argv=None):
     cli = argparse.ArgumentParser(prog="tiny-rec", description=__doc__)
+    cli.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     cmds = cli.add_subparsers(dest="command", required=True)
     server = cmds.add_parser("serve", help="serve the v1 HTTP API")
     db_arg(server)
@@ -49,13 +51,19 @@ def main(argv=None):
     server.add_argument("--port", type=int, default=8000)
     migrate = cmds.add_parser(
         "claim-legacy",
-        help="Assign one verified 384-dimensional space to all unidentified live items in this app",
+        help="assign one verified 384-dimensional space to all unidentified live items in this app",
     )
     db_arg(migrate)
     migrate.add_argument("--app", required=True)
     migrate.add_argument("--space-id", required=True)
-    for name in ("train", "versions", "rollback", "promote"):
-        sub = cmds.add_parser(name)
+    help_map = {
+        "train": "fit a candidate logistic scorer or VW model on closed windows",
+        "versions": "list trained model versions and the active version",
+        "rollback": "revert to the parent model version and freeze automation",
+        "promote": "activate a validated model version",
+    }
+    for name, summary in help_map.items():
+        sub = cmds.add_parser(name, help=summary)
         model_args(sub)
         if name == "train":
             sub.add_argument("--as-of", type=timestamp)
@@ -66,12 +74,45 @@ def main(argv=None):
             )
         if name == "promote":
             sub.add_argument("--version", type=int, required=True)
-    for name in ("learning-status", "freeze", "resume"):
-        sub = cmds.add_parser(name, help=f"{name} for adaptive VW ranking")
+    adaptive_help = {
+        "learning-status": "report adaptive VW training, validation, and trial status",
+        "freeze": "pause adaptive VW updates and cancel any running trial",
+        "resume": "re-enable adaptive VW updates for a dense-first surface",
+    }
+    for name, summary in adaptive_help.items():
+        sub = cmds.add_parser(name, help=summary)
         db_arg(sub)
         sub.add_argument("--app", required=True)
         sub.add_argument("--surface", required=True)
         sub.add_argument("--revision", type=int, required=True)
+    gc = cmds.add_parser(
+        "prune",
+        help="purge expired decisions and stale inventories, or compact retained audits",
+    )
+    db_arg(gc)
+    gc.add_argument(
+        "--retention-days",
+        type=float,
+        default=30.0,
+        help="retain decisions from the last N days (minimum 1 day; default 30)",
+    )
+    gc.add_argument("--app", help="restrict pruning and compaction to one app namespace")
+    gc.add_argument("--as-of", type=timestamp, help="reference timestamp (defaults to now)")
+    gc.add_argument(
+        "--compact-audits",
+        action="store_true",
+        help="zlib-compress retained decision audit records older than 24 hours",
+    )
+    gc.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="checkpoint WAL and VACUUM the database file after pruning",
+    )
+    gc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report counts without modifying the database",
+    )
     coverage = cmds.add_parser(
         "coverage", help="attest complete telemetry for a closed interval"
     )
@@ -107,18 +148,47 @@ def main(argv=None):
 
         from .api import create_app
 
-        raw = (
-            args.credentials.read_text()
-            if args.credentials
-            else os.environ.get("TINY_REC_CREDENTIALS")
-        )
+        try:
+            raw = (
+                args.credentials.read_text()
+                if args.credentials
+                else os.environ.get("TINY_REC_CREDENTIALS")
+            )
+        except OSError as exc:
+            cli.error(f"unable to read credentials file: {exc}")
         if not raw:
             cli.error("supply --credentials FILE or TINY_REC_CREDENTIALS JSON")
+        try:
+            creds = json.loads(raw)
+            app = create_app(args.db, creds)
+        except ValueError as exc:
+            cli.error(f"invalid credentials configuration: {exc}")
         uvicorn.run(
-            create_app(args.db, json.loads(raw)),
+            app,
             host=args.host,
             port=args.port,
         )
+        return 0
+    if cmd == "prune":
+        from .maintenance import prune
+
+        if not math.isfinite(args.retention_days) or args.retention_days < 1.0:
+            cli.error("--retention-days must be finite and at least 1")
+        if args.as_of is not None and not -math.inf < args.as_of <= time.time() + 1:
+            cli.error("--as-of must be finite and not in the future")
+        try:
+            result = prune(
+                args.db,
+                now=args.as_of,
+                retention_seconds=args.retention_days * 86400.0,
+                app=args.app,
+                compact_audits=args.compact_audits,
+                vacuum=args.vacuum,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            cli.error(str(exc))
+        print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     if cmd == "train":
         if args.vw_mode and args.model != "vw":
@@ -204,7 +274,7 @@ def main(argv=None):
                     cli.error("decision not found")
                 result = {
                     "response": json.loads(record[0]),
-                    "audit": json.loads(record[1]),
+                    "audit": loads(record[1]),
                     "vw_version": record[2],
                 }
             elif args.actor and args.document and args.visit:

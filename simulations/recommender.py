@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 
 from fastapi import HTTPException
 
-from tiny_rec import engine
+from tiny_rec import engine, store
 
 from .data import Dataset
 
@@ -116,7 +116,7 @@ def scores(audit):
     # never slot probability or a purported prediction of user satisfaction.
     return {
         c["document_id"]: round(c["prior"] * 100)
-        for c in json.loads(audit)["candidates"]
+        for c in store.loads(audit)["candidates"]
     }
 
 

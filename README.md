@@ -2,7 +2,7 @@
 
 Bring your own vectors and tell Tiny Rec what your users value. It returns an ordered list of IDs and uses feedback to personalize the next request, starting with the first user.
 
-Your backend runs the embedding models and keeps the source content. Tiny Rec runs locally with SQLite. The service needs no model download, embedding API or GPU.
+Your backend runs the embedding models and keeps the source content. Tiny Rec runs locally with SQLite on **Python 3.11** (prebuilt wheels for macOS, Linux `x86_64`/`aarch64`, and Windows `x64`, or via the included [`Dockerfile`](Dockerfile) on any host). The service needs no model download, embedding API or GPU.
 
 New feeds start with **dense similarity**. Saves, dislikes and corrections affect the next request. With a nonzero objective and verified reporting, Tiny Rec can learn which signals matter, test a challenger on a subset of readers and adopt it if it wins. [How automatic learning works](docs/operations.md#automatic-dense-first-learning)
 
@@ -107,3 +107,7 @@ uv run --locked --group eval python -m evals adaptive --gates evals/adaptive-gat
 Use fresh output paths. The [checks](docs/evaluation.md) compare relevant, missing and mismatched interests and measure how well a shortlist preserves exhaustive results. To tell whether recommendations cause more saves, run a [controlled comparison](docs/evaluation.md#measure-incremental-outcomes).
 
 For development, run `uv run --locked --group eval pytest -q`, `uvx ruff check src evals examples simulations tests`, `uvx ty check src evals examples simulations tests`, and `uv build`.
+
+## License
+
+Tiny Rec source code is released under the [BSD Zero Clause License (`0BSD`)](LICENSE). Third-party datasets downloaded on demand by optional simulations and evaluations retain their upstream terms; see [`simulations/README.md`](simulations/README.md#source-data).
