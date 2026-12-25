@@ -83,6 +83,21 @@ def draw(report, command, path):
                 for k, v in report.get("without_space", {}).items()
             ],
         )
+    elif command == "adaptive":
+        panel(
+            a,
+            "Greedy NDCG@5",
+            [(k, v) for k, v in report["ndcg"].items() if not k.startswith("feed_")],
+        )
+        panel(
+            b,
+            "Sampled feed NDCG@5",
+            [
+                (kind + " " + k, v["ndcg"]["feed_" + k])
+                for kind, v in report["categories"].items()
+                for k in ("default", "equal", "weighted")
+            ],
+        )
     elif command == "hybrid":
         panel(
             a,

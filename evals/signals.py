@@ -7,6 +7,7 @@ from dataclasses import replace
 import numpy as np
 
 from tiny_rec import bandit, signals
+from tiny_rec.comparison import paired as _paired
 
 from .metrics import prediction
 
@@ -17,26 +18,6 @@ def _predict(train, test, spaces, **options):
             signals.predict(ws, row.actor, row.shared, row.candidate, spaces, **options)
             for row in test
         ]
-
-
-def _paired(deltas, actors):
-    """Paired card-weighted loss difference, resampling whole actors."""
-    ids = np.unique(actors, return_inverse=True)[1]
-    sizes = np.bincount(ids)
-    sums = np.bincount(ids, weights=deltas)
-    interval = None
-    if len(sizes) >= 10:
-        rng = np.random.default_rng(17)
-        draws = []
-        for _ in range(500):
-            idx = rng.integers(len(sizes), size=len(sizes))
-            draws.append(sums[idx].sum() / sizes[idx].sum())
-        interval = np.quantile(draws, [0.025, 0.975]).tolist()
-    return {
-        "loss_minus_signals": float(np.mean(deltas)),
-        "actor_bootstrap_95": interval,
-        "actors_worse_with_signals": int(sum(sums < 0)),
-    }
 
 
 def compare(train, test, *, personal=False):

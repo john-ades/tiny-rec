@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from bisect import bisect_right
 
-from . import learning, ranking, signals
+from . import learning, ranking, rollout, signals
 from .store import packed
 
 
@@ -67,7 +67,10 @@ def _rewards(conn, scope, as_of, *, attribution=None, after=None, actor_filter=N
         counts["decisions"] += 1
         response, audit = json.loads(response_json), json.loads(audit_json)
         test = audit.get("feed", {}).get("experiment")
-        if test and test["arm"] == "control" and attribution is None:
+        trial = audit.get("feed", {}).get("trial", {})
+        if attribution is None and (
+            (test and test["arm"] == "control") or trial.get("arm") == "control"
+        ):
             counts["control_decisions"] = counts.get("control_decisions", 0) + 1
             continue
         rewards = []
@@ -111,7 +114,9 @@ def _rewards(conn, scope, as_of, *, attribution=None, after=None, actor_filter=N
             counts["observed"] += 1
             counts["positive_labels"] += label
         if attribution is None and any(r is not None for r in rewards):
-            records.append({"actor": actor, "audit": audit, "rewards": rewards})
+            records.append(
+                {"created": created, "actor": actor, "audit": audit, "rewards": rewards}
+            )
     return records, counts
 
 
@@ -131,6 +136,7 @@ def train(conn, app, surface, revision, as_of, *, mode="ccb"):
         objective = policy["objective"]["action"]
         info["signals"] = {
             "schema": signals.SCHEMA,
+            "serializer": signals.SERIALIZER,
             "objective": objective,
             "personal": mode == "personal",
             "weight": policy["actions"][objective]["weight"],
@@ -206,14 +212,22 @@ def promote(conn, app, surface, revision, version):
     scope = (app, surface, revision)
     parent = _parent(conn, scope, version)
     active = _active(conn, scope)
+    if active != version and active != parent:
+        raise ValueError("Active VW model changed since training")
+    trial = conn.execute(
+        f"SELECT status FROM adaptive_trials WHERE {rollout.WHERE} AND version=?",
+        (*scope, version),
+    ).fetchone()
+    if trial and trial["status"] != "promoted":
+        raise ValueError("Automatic candidate has not passed its randomized trial")
+    rollout.freeze(conn, scope, "manual_promotion")
     if active == version:
         return active
-    if active != parent:
-        raise ValueError("Active VW model changed since training")
     return _activate(conn, scope, version)
 
 
 def rollback(conn, app, surface, revision):
     scope = (app, surface, revision)
     active = _active(conn, scope)
+    rollout.freeze(conn, scope, "rollback")
     return _activate(conn, scope, _parent(conn, scope, active)) if active else 0

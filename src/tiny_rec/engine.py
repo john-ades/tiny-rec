@@ -1,6 +1,7 @@
 """Application-scoped catalog, decisions and reversible, bounded feedback."""
 
 import json
+import math
 import secrets
 import time
 from collections import Counter, defaultdict
@@ -10,7 +11,7 @@ from threading import RLock
 
 import numpy as np
 
-from . import feed, learning, ranking, retrieval, vectors
+from . import feed, learning, ranking, retrieval, rollout, routing, vectors
 from .store import digest, packed
 
 EVIDENCE_WINDOW = 24 * 3600
@@ -105,6 +106,9 @@ def write_policy(db, app, surface, body):
         (app, surface),
     ).fetchone()
     if not same_revision(row, body["revision"], raw):
+        if row:
+            rollout.freeze(db, (app, surface, row["revision"]), "policy_changed")
+        routing.register(db, app, surface, body, new=row is None)
         db.execute(
             "INSERT INTO policies VALUES (?,?,?,?)",
             (app, surface, body["revision"], raw),
@@ -112,6 +116,77 @@ def write_policy(db, app, surface, body):
     return {"revision": body["revision"]}
 
 
+def _compress_positives(
+    db, app, actor, now, catalog, pos_weights, space_weights, recent_keep=6, max_medoids=10
+):
+    """Two-timescale positive history: recent exact items + recency-decayed medoids."""
+    if len(pos_weights) <= recent_keep:
+        return pos_weights
+    last_at = dict(
+        db.execute(
+            """SELECT document_id, MAX(occurred) FROM events
+               WHERE app=? AND actor=? AND effective=1 AND occurred<=? AND received<=?
+               GROUP BY document_id""",
+            (app, actor, now, now),
+        )
+    )
+    half_life = 7 * 86400.0
+    ordered = sorted(
+        pos_weights.items(),
+        key=lambda kv: (-(last_at.get(kv[0]) or 0.0), -kv[1], kv[0]),
+    )
+    kept = {}
+    older = []
+    for doc_id, w in ordered:
+        age = max(0.0, now - (last_at.get(doc_id) or now))
+        if len(kept) < recent_keep and age <= EVIDENCE_WINDOW:
+            kept[doc_id] = w
+        else:
+            older.append((doc_id, w))
+    if not older:
+        return kept
+    clusters: list[list[tuple[str, float]]] = []
+    reps: list[dict] = []
+    for doc_id, w in older:
+        age = max(0.0, now - (last_at.get(doc_id) or now))
+        decayed = w * (
+            1.0
+            if age <= EVIDENCE_WINDOW
+            else (0.35 + 0.65 * math.exp(-(age - EVIDENCE_WINDOW) / half_life))
+        )
+        center = catalog[doc_id]["center"]
+        best_idx, best_sim = -1, -1.0
+        for idx, rep in enumerate(reps):
+            sim = vectors.similarity(center, rep, space_weights)
+            if sim is not None and sim > best_sim:
+                best_idx, best_sim = idx, sim
+        if best_sim >= 0.85:
+            clusters[best_idx].append((doc_id, decayed))
+        elif len(clusters) < max_medoids:
+            clusters.append([(doc_id, decayed)])
+            reps.append(center)
+        elif best_idx >= 0:
+            clusters[best_idx].append((doc_id, decayed))
+    for group in clusters:
+        if len(group) == 1:
+            kept[group[0][0]] = group[0][1]
+            continue
+        # Pick true medoid among top-8 recent/strong members in cluster to stay O(1).
+        probe = group[:8]
+        best_doc = max(
+            probe,
+            key=lambda item: sum(
+                vectors.similarity(
+                    catalog[item[0]]["center"],
+                    catalog[other[0]]["center"],
+                    space_weights,
+                )
+                or 0.0
+                for other in probe
+            ),
+        )[0]
+        kept[best_doc] = max(w for _, w in group)
+    return kept
 def profile_revision(db, app, actor):
     row = db.execute(
         "SELECT revision FROM profiles WHERE app=? AND actor=?", (app, actor)
@@ -356,15 +431,6 @@ class Engine:
         options = feed.Settings(**policy.get("feed", {}))
         exp = feed.experiment(policy, app, actor, surface)
         control = exp["control"] if exp and exp["arm"] == "control" else None
-        key, groups = feed.inventory(
-            db,
-            app,
-            docs,
-            generation,
-            options,
-            self.groups,
-            snapshot.public_digest if eligible is public else None,
-        )
         # A public topic card may seed a feed even when the host only wants to
         # display articles. Restricted source vectors require current authorization.
         source_ids = eligible if allowed is public else (allowed | public) - hidden
@@ -381,14 +447,54 @@ class Engine:
                 )
                 interests[space].extend((row, weight) for row in rows)
 
+        pos_sources = {
+            k: w for k, w in weights.items() if w > 0 and k in source_ids
+        }
+        if len(pos_sources) > 6:
+            pos_sources = _compress_positives(
+                db, app, actor, now, catalog, pos_sources, options.space_weights
+            )
+            effective_weights = {
+                **{k: w for k, w in weights.items() if w <= 0},
+                **pos_sources,
+            }
+        else:
+            effective_weights = weights
+        for k, weight in sorted(pos_sources.items()):
+            add(catalog[k]["blocks"], weight)
         for k, weight in sorted(weights.items()):
-            if weight and k in source_ids:
+            if weight < 0 and k in source_ids:
                 add(catalog[k]["blocks"], weight)
         seed_ids = set(body.get("seed_document_ids", [])) & source_ids
         for k in sorted(seed_ids):
             add(catalog[k]["blocks"], 1.0, catalog[k]["center"])
         temporary = validated(db, app, body.get("seed_vectors", []))
         add(temporary, 1.0)
+        scope_key = (app, surface, policy["revision"])
+        options, strategy = routing.resolve(
+            db,
+            app,
+            surface,
+            policy.get("feed", {}),
+            options,
+            interests,
+            docs,
+            snapshot.spaces,
+        )
+        all_refs = interests
+        if options.space_weights:
+            interests = {
+                s: v for s, v in all_refs.items() if s in options.space_weights
+            }
+        key, groups = feed.inventory(
+            db,
+            app,
+            docs,
+            generation,
+            options,
+            self.groups,
+            snapshot.public_digest if eligible is public else None,
+        )
         queries = [
             {space: vectors.center(vectors.Block(block.kind, [row]))}
             for space, block in temporary.items()
@@ -405,13 +511,14 @@ class Engine:
             docs,
             groups,
             source_ids,
-            weights,
+            effective_weights,
             seed_ids,
             options,
             control,
             queries,
         )
         info.update(
+            strategy=strategy,
             inventory=key,
             catalog_generation=generation,
             requested=body["limit"],
@@ -429,32 +536,58 @@ class Engine:
                 )
             )
             docs = [dict(d, popularity=counts.get(d["id"], 0)) for d in docs]
-        active = db.execute(
-            """SELECT a.version,m.model,m.diagnostics FROM vw_active a JOIN vw_versions m
-                    USING(app,surface,policy_revision,version) WHERE app=? AND surface=? AND policy_revision=?""",
-            (app, surface, policy["revision"]),
-        ).fetchone()
         seed = int(digest([app, actor, body["request_id"]])[:8], 16)
-        diagnostics = json.loads(active["diagnostics"]) if active else {}
         prepared = time.perf_counter()
-        selected, audit = ranking.rank(
-            docs,
-            interests,
-            [],
-            body.get("context", {}),
-            policy.get("context_matches", {}),
-            body["limit"],
-            seed,
-            model=active["model"] if active else None,
-            decision=selection,
-            past=past,
-            indexes=snapshot.indexes,
-            feature_version=diagnostics.get("feature_version", 1)
-            if active
-            else ranking.FEATURE_VERSION,
-            signal_model=diagnostics.get("signals"),
-            actor=actor,
-        )
+
+        def draw(active):
+            meta = json.loads(active["diagnostics"]) if active else {}
+            model = meta.get("signals")
+            expanded = None
+            if meta.get("automatic") and model:
+                expanded = {
+                    s: refs for s, refs in all_refs.items() if s in model["spaces"]
+                }
+            return ranking.rank(
+                docs,
+                interests,
+                [],
+                body.get("context", {}),
+                policy.get("context_matches", {}),
+                body["limit"],
+                seed,
+                model=active["model"] if active else None,
+                decision=selection,
+                past=past,
+                indexes=snapshot.indexes,
+                feature_version=meta.get("feature_version", 1)
+                if active
+                else ranking.FEATURE_VERSION,
+                signal_model=model,
+                actor=actor,
+                adaptive_refs=expanded,
+            )
+
+        active = None
+        try:
+            active = rollout.choose(db, scope_key, actor, now, strategy, info)
+            selected, audit = draw(active)
+        except Exception:
+            if not active and not rollout.state(db, scope_key):
+                raise
+            # Repeat the original draw with the identical seed, without VW.
+            selected, audit = draw(None)
+            rollout.recover(db, scope_key, info)
+            info["model_fallback"] = "scoring_error"
+            active = None
+        if (
+            strategy == "dense"
+            and policy.get("objective")
+            and db.execute(
+                "SELECT 1 FROM adaptive_state WHERE app=? AND surface=? AND policy_revision=? AND frozen=0",
+                scope_key,
+            ).fetchone()
+        ):
+            routing.shadow(audit, catalog, all_refs, snapshot.indexes, seed)
         ranked = time.perf_counter()
         audit["feed"] = info
         audit["logistic_version"] = learning.active_version(

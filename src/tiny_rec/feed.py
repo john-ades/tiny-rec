@@ -28,6 +28,8 @@ class Settings:
     fresh_seconds: int = 604800
     space_weights: dict[str, float] | None = None
     retrieval_mode: str = "cascade"
+    dense_first: bool | None = None
+    adaptive: bool | None = None
 
 
 Control = Literal[
@@ -366,6 +368,24 @@ def annotate(pool, docs, selection: Selection, past=()):
             c["recent_similarity"] = min(1.0, float(score))
 
 
+def _plausible_mask(pool, mask, utilities, min_choices=3, margin=0.25):
+    """Exclude disliked items when possible and focus exploration on plausible rivals."""
+    non_neg = [i for i in mask if pool[i]["prior"] >= 0]
+    if non_neg:
+        mask = non_neg
+    if len(mask) <= min_choices:
+        return mask
+    best_u = max(utilities[i] for i in mask)
+    if best_u <= 0:
+        return mask
+    close = [i for i in mask if utilities[i] >= best_u - margin]
+    if len(close) >= min_choices:
+        return close
+    ranked = sorted(mask, key=lambda i: (-utilities[i], -pool[i]["prior"], i))
+    keep = set(ranked[:min_choices])
+    return [i for i in mask if i in keep]
+
+
 def choose_mask(
     pool,
     remaining,
@@ -375,6 +395,8 @@ def choose_mask(
     wanted,
     selection: Selection,
     similarities,
+    scores=None,
+    has_familiar=True,
 ):
     """Every cluster gets a turn before a repeat. Within a round prefer fresh choices."""
     options = selection.options
@@ -390,16 +412,22 @@ def choose_mask(
     new = [i for i in allowed if not selection.known(pool[i]["document_id"])]
     if options.prefer_unseen:
         allowed = new or [i for i in allowed if pool[i]["unseen"]] or allowed
-    # Spend the discovery budget as soon as we run out of matches,
-    # or when all remaining positions are needed to meet it.
+    utilities = scores if scores is not None else [c["prior"] for c in pool]
+    # Spend the discovery budget once familiar matches run out (when any existed),
+    # or when the remaining positions are needed to meet it.
     familiar = [i for i in allowed if pool[i]["interests"]]
     if familiar and slots_left > wanted and options.exploration:
-        return familiar, "interest"
-    if wanted:
+        return _plausible_mask(pool, familiar, utilities), "interest"
+    if wanted and (slots_left <= wanted or has_familiar):
         novel = [i for i in new if pool[i]["unexpected"]]
         if novel:
-            return novel, "discovery"
-    return allowed, "rank"
+            mmr = [
+                utilities[i]
+                - (0.20 * max(0.0, float(similarities[i])) if np.isfinite(similarities[i]) else 0.0)
+                for i in range(len(pool))
+            ]
+            return _plausible_mask(pool, novel, mmr), "discovery"
+    return _plausible_mask(pool, allowed, utilities), "rank"
 
 
 def record_distances(slots, docs, options=Settings()):

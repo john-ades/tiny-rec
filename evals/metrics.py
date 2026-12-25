@@ -63,6 +63,26 @@ def ranking(ids, grades, k):
     }
 
 
+def signed_ndcg(ids, grades, k):
+    """Valence-aware NDCG: positive grades add discounted gain; negative grades subtract it."""
+    if k <= 0 or len(ids) != len(set(ids)) or set(ids) - set(grades):
+        raise ValueError("invalid cutoff, duplicate IDs or unjudged results")
+    if any(not isfinite(v) or not -30 <= v <= 30 for v in grades.values()):
+        raise ValueError("signed grades must be finite in [-30,30]")
+
+    def term(v, rank_idx):
+        if v == 0:
+            return 0.0
+        mag = (2 ** abs(v) - 1) / log2(rank_idx + 2)
+        return mag if v > 0 else -mag
+
+    ideal = fsum(
+        (2**v - 1) / log2(i + 2)
+        for i, v in enumerate(sorted((v for v in grades.values() if v > 0), reverse=True)[:k])
+    )
+    return ratio(fsum(term(grades[d], i) for i, d in enumerate(ids[:k])), ideal)
+
+
 def cluster_ndcg(ids, grades, clusters, k):
     """Credit only the first result per cluster. Ideal picks each cluster's best."""
     ideal = {}

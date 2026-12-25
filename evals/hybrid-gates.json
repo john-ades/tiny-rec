@@ -1,4 +1,5 @@
 {
+  "methods.dense.ndcg.mean": {"min": 0.99},
   "methods.cascade.candidate_recall.mean": {"min": 0.95},
   "methods.cascade.candidate_recall.n": {"min": 8}
 }

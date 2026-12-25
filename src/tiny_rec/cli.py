@@ -66,6 +66,12 @@ def main(argv=None):
             )
         if name == "promote":
             sub.add_argument("--version", type=int, required=True)
+    for name in ("learning-status", "freeze", "resume"):
+        sub = cmds.add_parser(name, help=f"{name} for adaptive VW ranking")
+        db_arg(sub)
+        sub.add_argument("--app", required=True)
+        sub.add_argument("--surface", required=True)
+        sub.add_argument("--revision", type=int, required=True)
     coverage = cmds.add_parser(
         "coverage", help="attest complete telemetry for a closed interval"
     )
@@ -133,16 +139,31 @@ def main(argv=None):
         return 0
     as_of = getattr(args, "as_of", None)
     now = time.time() if as_of is None else as_of
-    from . import bandit, learning
+    from . import bandit, learning, rollout
 
     with closing(connect(args.db)) as db, db:
         db.execute(
             "BEGIN IMMEDIATE"
-            if cmd in {"train", "coverage", "promote", "rollback"}
+            if cmd in {"train", "coverage", "promote", "rollback", "freeze", "resume"}
             else "BEGIN"
         )
         key = args.app, args.surface, getattr(args, "revision", None)
-        if cmd == "coverage":
+        if cmd in {"learning-status", "freeze", "resume"}:
+            if cmd != "learning-status" and not rollout.state(db, key):
+                cli.error("This policy revision has no automatic learner.")
+            if cmd == "freeze":
+                rollout.freeze(db, key)
+            elif cmd == "resume":
+                active = rollout.load(db, key, bandit._active(db, key))
+                if active and not json.loads(active["diagnostics"]).get("automatic"):
+                    cli.error(
+                        "Roll back the manual VW ranker before resuming automation."
+                    )
+                db.execute(
+                    f"UPDATE adaptive_state SET frozen=0 WHERE {rollout.WHERE}", key
+                )
+            result = rollout.status(db, key)
+        elif cmd == "coverage":
             if (
                 not math.isfinite(args.start)
                 or not math.isfinite(args.end)
@@ -161,8 +182,13 @@ def main(argv=None):
                     "SELECT body FROM policies WHERE app=? AND surface=? AND revision=?",
                     scope,
                 ).fetchone()
-                if not policy or "experiment" not in json.loads(policy[0]):
-                    cli.error("all-channel coverage requires an experiment revision")
+                if not policy or (
+                    "experiment" not in json.loads(policy[0])
+                    and not rollout.state(db, scope)
+                ):
+                    cli.error(
+                        "all-channel coverage requires an experiment or adaptive revision"
+                    )
                 db.execute(
                     "INSERT OR IGNORE INTO experiment_coverage VALUES (?,?,?,?,?)",
                     (*scope, args.start, args.end),

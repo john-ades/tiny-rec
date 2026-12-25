@@ -1,0 +1,7 @@
+{
+  "cases": {"min": 24},
+  "parity": {"min": 24},
+  "min_fill": {"min": 1},
+  "gain_empty": {"min": 0.01},
+  "gain_shuffled": {"min": 0.01}
+}

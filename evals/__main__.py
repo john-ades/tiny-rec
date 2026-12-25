@@ -64,6 +64,7 @@ def main(argv=None):
         "train-cost",
         "cases",
         "hybrid",
+        "adaptive",
         "signals",
         "ratings",
     ):
@@ -82,6 +83,10 @@ def main(argv=None):
                 "--vw-mode", choices=("signals", "personal"), default="signals"
             )
             sub.add_argument("--train-end", type=timestamp, required=True)
+        elif cmd == "adaptive":
+            sub.add_argument(
+                "--split", choices=["validation", "test"], default="validation"
+            )
         elif cmd == "ratings":
             sub.add_argument("--input", type=Path, required=True)
             sub.add_argument(
@@ -135,6 +140,10 @@ def main(argv=None):
                 rows=args.rows,
                 retrieval_mode=args.retrieval_mode,
             )
+        elif args.command == "adaptive":
+            from .adaptive import run as adaptive_run
+
+            report = adaptive_run(args.split)
         elif args.command == "hybrid":
             from .hybrid import run as hybrid_run
 

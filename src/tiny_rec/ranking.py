@@ -80,6 +80,8 @@ def _pool(
     selection: feed.Selection,
     indexes,
     stats,
+    adaptive_refs=None,
+    scorer=None,
 ):
     """Score authorized documents, then keep a bounded, fillable shortlist."""
     options, control = selection.options, selection.control
@@ -111,10 +113,45 @@ def _pool(
                 selection.seen or selection.interacted or selection.seeds
             ):
                 order = sorted(order, key=lambda i: selection.known(documents[i]["id"]))
+            # Reserve at least one top candidate per active positive interest
+            # before a single dense cluster family crowds out secondary hobbies.
+            interest_reps = []
+            if len(selection.interests) > 1:
+                for g, (_, vec) in selection.interests.items():
+                    hit = next(
+                        (
+                            i
+                            for i in order
+                            if selection.groups[documents[i]["id"]] == g
+                            or (
+                                (
+                                    s := vectors.similarity(
+                                        documents[i]["center"],
+                                        vec,
+                                        options.space_weights,
+                                    )
+                                )
+                                is not None
+                                and s >= options.interest_similarity
+                            )
+                        ),
+                        None,
+                    )
+                    if hit is None:
+                        best_i, best_s = None, 0.0
+                        for i in order:
+                            s = vectors.similarity(
+                                documents[i]["center"], vec, options.space_weights
+                            )
+                            if s is not None and s > best_s:
+                                best_i, best_s = i, s
+                        hit = best_i
+                    if hit is not None:
+                        interest_reps.append(hit)
             # Keep the highest-ranked new alternatives before taking one
             # representative per group. Either preference can run out.
             novel = (i for i in order if novel_item(i))
-            reserved = list(islice(novel, selection.discovery_count(limit)))
+            reserved = interest_reps + list(islice(novel, selection.discovery_count(limit)))
             if options.diverse:
                 leaders = {}
                 for i in [*reserved, *order]:
@@ -125,6 +162,7 @@ def _pool(
             order = list(dict.fromkeys([*reserved, *order]))
         return order[:budget]
 
+    predictions = {}
     if control in ("popular", "recent", "random"):
         if control != "random":
             field = "popularity" if control == "popular" else "published"
@@ -137,7 +175,37 @@ def _pool(
         )
         indices = shortlist(candidates, scores)
         stats["rerank_pool"] = len(candidates)
+        if scorer is not None:
+            original = set(indices)
+            merged = retrieval.expand(
+                documents,
+                adaptive_refs,
+                indexes,
+                options,
+                budget,
+                order,
+                adjust,
+                shortlist,
+                indices,
+                signals,
+            )
+            inputs = retrieval.evidence(merged, signals)
+            cards = [{"signals": inputs[i]} for i in merged]
+            utility = np.zeros(len(documents))
+            utility[merged] = scorer(cards)
+            predictions = {
+                i: card["objective_probability"]
+                for i, card in zip(merged, cards, strict=True)
+                if "objective_probability" in card
+            }
+            if predictions:
+                # Preserve dense priors (including adjustments) as tie breakers.
+                ordered = merged[np.argsort(-scores[merged], kind="stable")]
+                indices = shortlist(ordered, utility)
+            stats["merged_pool"] = len(merged)
+            stats["retrieved_by_model"] = len(set(indices) - original)
         stats["scored"] = {name: len(sig.indices) for name, sig in signals.items()}
+        stats["reference_count"] = max((len(v) for v in interests.values()), default=0)
     evidence = retrieval.evidence(indices, signals)
     docs = [documents[i] for i in indices]
     pool = [
@@ -147,6 +215,7 @@ def _pool(
             "document_revision": d["revision"],
             "prior": float(scores[i]),
             "signals": evidence[i],
+            **({"objective_probability": predictions[i]} if i in predictions else {}),
             "features": _metadata_features(d["metadata"]),
         }
         for i, d in zip(indices, docs, strict=True)
@@ -239,6 +308,7 @@ def rank(
     feature_version=FEATURE_VERSION,
     signal_model=None,
     actor=None,
+    adaptive_refs=None,
 ):
     """Return the sampled ordering and its decision-time training record."""
     if decision is None:
@@ -270,6 +340,25 @@ def rank(
     request_seed = _stable_seed(seed)
     rng = np.random.default_rng(request_seed)
     stats = {}
+    shared = sorted(
+        _feature(k, v)
+        for k, v in context.items()
+        if k in matches and isinstance(v, str)
+    )
+
+    def predict(cards):
+        if (
+            not signal_model
+            or signal_model["schema"] not in signals.SCHEMAS
+            or not model
+            or actor is None
+        ):
+            raise ValueError("Invalid VW signal model")
+        with _workspace_lock:
+            return signals.score_pool(
+                _serving_workspace(model), signal_model, actor, shared, cards
+            )
+
     pool, shortlist = _pool(
         documents,
         {} if control == "context" else interests,
@@ -280,13 +369,10 @@ def rank(
         decision,
         indexes,
         stats,
+        adaptive_refs,
+        predict if adaptive_refs is not None else None,
     )
     feed.annotate(pool, shortlist, decision, past)
-    shared = sorted(
-        _feature(k, v)
-        for k, v in context.items()
-        if k in matches and isinstance(v, str)
-    )
     audit = {
         "feature_version": feature_version,
         "retrieval": stats,
@@ -302,12 +388,14 @@ def rank(
     scores = None
     lines = []
     if signal_model and (not control or control == "unconstrained"):
-        if signal_model["schema"] != signals.SCHEMA or not model or actor is None:
-            raise ValueError("Invalid VW signal model")
-        with _workspace_lock:
-            scores = signals.score_pool(
-                _serving_workspace(model), signal_model, actor, shared, pool
-            )
+        if adaptive_refs is None:
+            scores = predict(pool)
+        else:
+            rate = signal_model["base_rate"]
+            scores = [
+                signal_model["weight"] * (c.get("objective_probability", rate) - rate)
+                for c in pool
+            ]
         audit["signal_model"] = signal_model["schema"]
     elif model and not signal_model:
         lines = _feature_lines(pool, shared, feature_version)
@@ -320,6 +408,7 @@ def rank(
     pair_scores = feed.pair_scores(shortlist, options)
     similarities = np.full(len(pool), -np.inf)
     wanted = decision.discovery_count(size)
+    has_familiar = any(c.get("interests") for c in pool)
     for pos in range(size):
         if control:
             mask, intent = sorted(remaining), "control"
@@ -333,14 +422,28 @@ def rank(
                 wanted,
                 decision,
                 similarities,
+                scores=scores,
+                has_familiar=has_familiar,
             )
+        slot_scores = scores
+        if intent == "discovery" and not control:
+            base_u = scores if scores is not None else [c["prior"] for c in pool]
+            slot_scores = [
+                base_u[i]
+                - (
+                    0.20 * max(0.0, float(similarities[i]))
+                    if np.isfinite(similarities[i])
+                    else 0.0
+                )
+                for i in range(len(pool))
+            ]
         if control and control != "unconstrained":
             action = mask[0]  # Control pools already have their requested order.
             probability = 1.0
             entropy = 0.0
             mask = [action]
         elif not model or scores is not None:
-            action, probability, entropy = _epsilon_draw(pool, mask, rng, scores)
+            action, probability, entropy = _epsilon_draw(pool, mask, rng, slot_scores)
         else:
             # VW conditions on the actual preceding choices. Constrain those
             # slots to their logged actions, then draw once from this mask.
@@ -426,6 +529,8 @@ def _train_record(ws, record):
 
 def train_policy(records):
     """Rebuild from corrected feedback, limiting how much any one actor contributes."""
+    import random
+
     counts = {}
     retained = []
     for record in reversed(records):
@@ -439,10 +544,18 @@ def train_policy(records):
         return None
     from vowpalwabbit import Workspace
 
-    workspace = Workspace(VW_ARGS)
+    passes = 3 if len(retained) < 200 else 2
+    l2 = 0.02 / max(100, len(retained) * passes)
+    workspace = Workspace(f"{VW_ARGS} --l2 {l2:.8g}")
     try:
-        for record in reversed(retained):
-            _train_record(workspace, record)
+        ordered = list(reversed(retained))
+        rng = random.Random(17)
+        for ep in range(passes):
+            batch = list(ordered)
+            if ep > 0:
+                rng.shuffle(batch)
+            for record in batch:
+                _train_record(workspace, record)
         return _save(workspace)
     finally:
         workspace.finish()

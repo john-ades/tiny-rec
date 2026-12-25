@@ -88,15 +88,29 @@ def sparse_scores(docs, ids, index, query):
     )
 
 
+def _matrix_scores(blocks, batch):
+    # Uniform short matrices fit a bounded batched multiply. Keep the blocked
+    # path for long, multiple or heterogeneous parts.
+    shape = blocks[0].rows[0].shape
+    if len(blocks) * shape[0] * max(
+        shape[1], max(len(q) for q, _ in batch)
+    ) <= 1_000_000 and all(
+        len(b.rows) == 1 and b.rows[0].shape == shape for b in blocks
+    ):
+        rows = np.stack([b.rows[0].T for b in blocks])
+        return np.column_stack(
+            [(q @ rows).max(axis=2).sum(axis=1, dtype=np.float64) for q, _ in batch]
+        )
+    return np.asarray(
+        [[max(maxsim(q, m) for m in b.rows) for q, _ in batch] for b in blocks]
+    )
+
+
 def score(docs, indices, space, refs, indexes):
     kind = docs[indices[0]]["blocks"][space].kind
     n = len(indices)
-    best = np.zeros(n)
-    total = np.zeros(n)
-    penalty = np.zeros(n)
     raw = np.full(n, -np.inf)
     strongest = np.zeros(n)
-    mass = 0.0
     index = indexes.get(space) if indexes else None
     if (
         isinstance(index, DenseIndex)
@@ -111,9 +125,9 @@ def score(docs, indices, space, refs, indexes):
             parts, starts = dense_matrix(blocks)
         elif kind == "sparse":
             ids = {docs[i]["id"]: j for j, i in enumerate(indices)}
-    for start in range(0, len(refs), 32):
-        batch = refs[start : start + 32]
-        weights = np.asarray([w for _, w in batch])
+
+    def _sims(batch):
+        nonlocal raw, strongest
         if kind == "dense":
             sims = parts @ np.stack([v for v, _ in batch]).T
             if starts is not None:
@@ -123,9 +137,7 @@ def score(docs, indices, space, refs, indexes):
                 [sparse_scores(blocks, ids, indexes[space], v) for v, _ in batch]
             )
         else:
-            sims = np.asarray(
-                [[max(maxsim(q, m) for m in b.rows) for q, _ in batch] for b in blocks]
-            )
+            sims = _matrix_scores(blocks, batch)
         raw = np.maximum(raw, sims.max(axis=1))
         sims = np.maximum(sims, 0.0)
         if kind == "sparse":
@@ -134,18 +146,65 @@ def score(docs, indices, space, refs, indexes):
             sims = sims / np.array([len(v) for v, _ in batch])
         np.minimum(sims, 1.0, out=sims)
         strongest = np.maximum(strongest, sims.max(axis=1))
-        evidence = sims * weights
-        pos = weights > 0
-        best = np.maximum(best, evidence.max(axis=1))
-        total += evidence[:, pos].sum(axis=1)
-        mass += float(weights[pos].sum())
-        penalty = np.minimum(penalty, evidence.min(axis=1))
+        if kind == "dense" and n >= 8:
+            # Remove shared anisotropic cone offset using only currently eligible items.
+            base = np.minimum(0.78, np.quantile(sims, 0.30, axis=0))
+            adj = np.maximum(0.0, sims - base) / np.maximum(1e-6, 1.0 - base)
+        else:
+            adj = sims
+        return sims, adj
+
+    pos_refs = [r for r in refs if r[1] > 0]
+    neg_refs = [r for r in refs if r[1] < 0]
+    tau = 0.06
+    best = np.zeros(n)
+    pos_raw_max = np.zeros(n)
+    pmax = np.full(n, -np.inf)
+    gate_sum = np.zeros(n)
+    gate_val = np.zeros(n)
+    for start in range(0, len(pos_refs), 32):
+        batch = pos_refs[start : start + 32]
+        pw = np.asarray([w for _, w in batch])
+        raw_s, adj_s = _sims(batch)
+        pos_raw_max = np.maximum(pos_raw_max, raw_s.max(axis=1))
+        best = np.maximum(best, (adj_s * pw).max(axis=1))
+        bmax = adj_s.max(axis=1)
+        new_max = np.maximum(pmax, bmax)
+        rescale = np.where(np.isfinite(pmax), np.exp((pmax - new_max) / tau), 0.0)
+        gates = np.exp((adj_s - new_max[:, None]) / tau) * pw
+        gate_sum = gate_sum * rescale + gates.sum(axis=1)
+        gate_val = gate_val * rescale + (gates * adj_s).sum(axis=1)
+        pmax = new_max
+    positive = (
+        0.6 * best + 0.4 * gate_val / np.maximum(1.0, gate_sum)
+        if pos_refs
+        else np.zeros(n)
+    )
+
+    penalty = np.zeros(n)
+    neg_adj_max = np.zeros(n)
+    for start in range(0, len(neg_refs), 32):
+        batch = neg_refs[start : start + 32]
+        nw = np.asarray([w for _, w in batch])
+        raw_s, adj_s = _sims(batch)
+        neg_adj_max = np.maximum(neg_adj_max, adj_s.max(axis=1))
+        if pos_refs:
+            # Attenuate collateral overlap when an item matches a positive hobby much more strongly.
+            excess = np.maximum(0.0, adj_s - 0.5 * np.maximum(0.0, pmax[:, None]))
+            eff_s = np.where(raw_s >= pos_raw_max[:, None], adj_s, adj_s * excess)
+        else:
+            eff_s = adj_s
+        penalty = np.minimum(penalty, (eff_s * nw).min(axis=1))
+    if pos_refs and neg_refs:
+        # An item closer to an explicit dislike than to any positive hobby loses positive rescue as neg -> 1.
+        positive = np.where(neg_adj_max > pmax, positive * (1.0 - neg_adj_max), positive)
+
     return Signal(
         kind,
         np.asarray(indices),
         raw,
         strongest,
-        0.6 * best + 0.4 * total / max(1.0, mass),
+        positive,
         penalty,
     )
 
@@ -160,12 +219,17 @@ def fuse(n, signals, weights):
     return np.divide(sums, mass, out=sums, where=mass > 0), mass > 0
 
 
-def rank_scores(docs, refs, indexes, options, budget, order, adjust, shortlist):
+def rank_scores(
+    docs, refs, indexes, options, budget, order, adjust, shortlist, *, reuse=None
+):
     """Return scores, reranked indices and compact evidence for the selected pool."""
     signals = {}
     late = {}
     for space, queries in sorted(refs.items()):
         if not queries or options.space_weights and space not in options.space_weights:
+            continue
+        if reuse and space in reuse:
+            signals[space] = reuse[space]
             continue
         indices = [i for i, d in enumerate(docs) if space in d["blocks"]]
         if not indices:
@@ -221,3 +285,63 @@ def evidence(indices, signals):
                     "negative": float(s.negative[p]),
                 }
     return result
+
+
+def _matrix_proposals(docs, refs, budget, order):
+    """Use pooled rows to propose late-interaction matches beyond the cheap lists."""
+    from .vectors import Block, center
+
+    for space, queries in refs.items():
+        indices = [i for i, d in enumerate(docs) if space in d["blocks"]]
+        if not indices or docs[indices[0]]["blocks"][space].kind != "multivector":
+            continue
+        rows = np.stack([docs[i]["center"][space] for i in indices])
+        affinity = np.zeros(len(indices))
+        for query, weight in queries:
+            if weight > 0:
+                pooled = center(Block("multivector", [query]))
+                np.maximum(affinity, weight * (rows @ pooled), out=affinity)
+        local = np.full(len(docs), -np.inf)
+        local[indices] = affinity
+        yield from order[
+            np.argsort(-local[order], kind="stable")[: min(len(indices), budget)]
+        ]
+
+
+def expand(
+    docs, refs, indexes, options, budget, order, adjust, shortlist, dense_ids, signals
+):
+    """Keep the dense selection and independently retrieve each admitted channel."""
+    from dataclasses import replace
+
+    # Bound incremental work per source to a quarter of the dense pool.
+    depth = max(1, budget // 4)
+    base = set(dense_ids)
+    if refs.keys() - signals.keys():
+        if options.retrieval_mode == "cascade" and len(docs) > budget:
+            base.update(_matrix_proposals(docs, refs, depth, order))
+        # Force the dense baseline and the independent proposals into MaxSim.
+        _, _, channels = rank_scores(
+            docs,
+            refs,
+            indexes,
+            replace(options, space_weights=None),
+            depth,
+            order,
+            adjust,
+            lambda ids, scores: list(base.union(shortlist(ids, scores))),
+            reuse=signals,
+        )
+        signals.update(channels)
+    keep = np.zeros(len(docs), dtype=bool)
+    keep[dense_ids] = True
+    for name, channel in signals.items():
+        if name not in refs:
+            continue
+        local = np.full(len(docs), -np.inf)
+        local[channel.indices] = channel.score
+        best = order[
+            np.argsort(-local[order], kind="stable")[: min(depth, len(channel.indices))]
+        ]
+        keep[best] = True
+    return order[keep[order]]

@@ -152,7 +152,10 @@ def benchmark(
                 json={
                     "revision": 1,
                     "actions": {},
-                    "feed": {"retrieval_mode": retrieval_mode},
+                    "feed": {
+                        "retrieval_mode": retrieval_mode,
+                        "dense_first": not mixed,
+                    },
                 },
             ).raise_for_status()
             initial = _bytes(db)

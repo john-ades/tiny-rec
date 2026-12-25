@@ -407,9 +407,15 @@ components:
           additionalProperties: false
           description: Cluster and discovery constraints applied before sampling each slot.
           properties:
+            dense_first:
+              type: boolean
+              description: Use a dense prior when comparable, otherwise blend. Defaults on for surfaces created after upgrade.
+            adaptive:
+              type: boolean
+              description: Learn from covered displays for a nonzero objective. Defaults on for new dense-first feeds. Explicit space weights or a host experiment disable automation.
             space_weights:
               type: object
-              description: Select spaces and relative weights. Omit for equal weighting of all comparable spaces.
+              description: Select spaces and relative weights. Overrides dense-first and automatic learning.
               minProperties: 1
               propertyNames: {$ref: '#/components/schemas/Id'}
               additionalProperties: {type: number, exclusiveMinimum: 0}

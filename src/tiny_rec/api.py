@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
 
-from . import engine
+from . import adaptive, engine
 from .store import connect, initialize, packed
 
 CONTRACT = yaml.safe_load(files("tiny_rec").joinpath("openapi.yaml").read_text())
@@ -30,7 +30,7 @@ def create_app(db_path, credentials, clock=None):
     core = engine.Engine()
     now = clock or time.time
 
-    api = FastAPI(title="Tiny Rec")
+    api = FastAPI(title="Tiny Rec", lifespan=adaptive.lifespan(db_path, now))
     api.openapi = lambda: CONTRACT
 
     @api.exception_handler(engine.Failure)

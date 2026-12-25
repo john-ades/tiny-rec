@@ -211,7 +211,7 @@ def test_block_maxsim():
 
 def test_cascade_and_exact_and_direct(api):
     c, path = api
-    policy(c)
+    policy(c, dense_first=False)
     for i in range(100):
         publish(
             c, str(i), dict(D, vector=[100 - i, i, 0]), dict(M, vectors=[[1, 0]])
@@ -220,7 +220,9 @@ def test_cascade_and_exact_and_direct(api):
     publish(c, "restricted", D, S, M, visibility="restricted")
     for mode, seed in [("first", [D, M]), ("direct", [M]), ("exact", [D, M])]:
         if mode == "exact":
-            policy(c, rev=2, retrieval_mode="exact").raise_for_status()
+            policy(
+                c, rev=2, retrieval_mode="exact", dense_first=False
+            ).raise_for_status()
         c.post(
             "/v1/recommend", json=dict(REQ, request_id=mode, seed_vectors=seed)
         ).raise_for_status()
@@ -352,7 +354,7 @@ def test_app_registry_restrictions_and_feedback(api):
 
     assert prior("before") == 0
     post("reject", True, 1)
-    assert prior("negative") == pytest.approx(-(2 + 5 / 6) / 3)
+    assert prior("negative") == pytest.approx(-1)
     post("undo", False, 2)
     assert prior("restored") == 0
     post("again", True, 3)
@@ -364,7 +366,7 @@ def test_vw_decision_inputs_are_immutable(api):
     from tiny_rec.ranking import _feature_lines
 
     c, path = api
-    policy(c)
+    policy(c, dense_first=False)
     for i in range(9):
         publish(c, str(i), D, S, M)
     req = dict(REQ, limit=1, seed_vectors=[dict(D, vector=[3.1415926535, 1, 2]), M, S])
@@ -399,3 +401,62 @@ def test_inferred_groups_use_only_active_spaces(api):
         result = c.post("/v1/recommend", json=dict(REQ, request_id=str(rev))).json()
         assert len(result["items"]) == count
         assert read(path, str(rev))["feed"]["eligible_clusters"] == count
+
+
+def test_dense_first_shadow_and_whole_request_fallback(api):
+    c, path = api
+    c.put(
+        "/v1/surfaces/home/policy",
+        json={
+            "revision": 1,
+            "actions": {"save": {"kind": "state", "key": "saved", "weight": 1}},
+            "objective": {"action": "save", "window_seconds": 60},
+        },
+    ).raise_for_status()
+    publish(c, "dense", dict(D, vector=[0, 1, 0]), S, M)
+    publish(c, "lexical", S, M)
+    publish(c, "private", D, visibility="restricted")
+    body = dict(REQ, seed_vectors=[D, S, M])
+    result = c.post("/v1/recommend", json=body).raise_for_status().json()
+    audit = read(path)
+    assert audit["retrieval"]["scored"] == {"photo": 1}
+    assert all(row["prior"] == 0 for row in audit["candidates"])
+    assert {r["document_id"] for r in audit["candidates"]} == {"dense", "lexical"}
+    assert all(
+        set(row["shadow_signals"]) == {"terms", "tokens"} for row in audit["candidates"]
+    )
+    assert not any("signals" in i for i in result["items"])
+    c.post(
+        "/v1/recommend",
+        json=dict(
+            body,
+            request_id="fallback",
+            eligibility={"mode": "allowlist", "document_ids": ["lexical"]},
+        ),
+    ).raise_for_status()
+    fallback = read(path, "fallback")
+    assert fallback["retrieval"]["scored"] == {"terms": 1, "tokens": 1}
+    assert fallback["feed"]["strategy"] == "fallback"
+    assert "shadow_signals" not in fallback["candidates"][0]
+    policy(c, rev=2, dense_first=False).raise_for_status()
+    assert c.post("/v1/recommend", json=body).json() == result
+    assert read(path) == audit
+    c.post("/v1/recommend", json=dict(body, request_id="hybrid")).raise_for_status()
+    assert len(read(path, "hybrid")["retrieval"]["scored"]) == 3
+
+
+def test_batched_late_scores_match_blocked():
+    import numpy as np
+
+    from tiny_rec import retrieval, vectors
+
+    rng = np.random.default_rng(16)
+    blocks = [
+        vectors.Block("multivector", [vectors.unit(rng.normal(size=(5, 7)))])
+        for _ in range(22)
+    ]
+    batch = [(vectors.unit(rng.normal(size=(n, 7))), 1) for n in [1, 4, 18]]
+    expected = np.asarray(
+        [[vectors.maxsim(q, b.rows[0]) for q, _ in batch] for b in blocks]
+    )
+    assert retrieval._matrix_scores(blocks, batch) == pytest.approx(expected, abs=1e-5)

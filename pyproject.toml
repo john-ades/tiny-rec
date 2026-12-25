@@ -6,7 +6,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.12"
 dependencies = [
   "fastapi>=0.116,<1", "uvicorn>=0.32,<1",
-  "numpy>=1.26,<3", "scikit-learn>=1.6,<2",
+  "numpy>=1.26,<3", "scipy>=1.11,<2", "scikit-learn>=1.6,<2",
   "vowpalwabbit==9.11.9", "jsonschema>=4.23,<5", "rfc3339-validator>=0.1.4,<1", "PyYAML>=6,<7"
 ]
 
@@ -24,7 +24,6 @@ eval = [
     "matplotlib>=3.9,<4",
     "packaging>=23",
     "psutil>=6,<8",
-    "scipy>=1.11,<2",
 ]
 
 [build-system]

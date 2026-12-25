@@ -109,7 +109,21 @@ These examples combine with authorized seed IDs and signed historical feedback. 
 
 ### Combining retrieval methods
 
-Set `feed` in a surface policy. Omitting `space_weights` uses equal weights across available spaces. A supplied map selects exactly those spaces, with strictly positive relative weights. Publishing the policy before the corresponding documents is supported. Only registered spaces can be used for query vectors.
+The first successful publication of a new app and surface sets its default to dense-first. Any initial revision number works. Pre-upgrade surfaces keep equal weighting when options are omitted, including on later revisions. Each policy is a complete replacement.
+
+| Optional feed setting | Behavior |
+|---|---|
+| `dense_first: true` | Use dense evidence whenever at least one authorized reference and eligible item share a dense space. |
+| `dense_first: false` | Blend all comparable spaces equally and disable automated updates. |
+| `adaptive: false` | Keep the configured retrieval behavior without automatic learning. |
+| `adaptive: true` | Opt an existing surface into dense-first learning with a nonzero objective. A host experiment, explicit weights or `dense_first: false` take precedence. |
+| `space_weights` | Override the defaults and select a fixed set of spaces. |
+
+A comparable dense score of zero or a negative preference still counts. The initial ranking averages the comparable dense spaces. Other items remain eligible with zero embedding contribution. If there is no dense comparison anywhere in the authorized request, use the existing blend for the entire request. Unseeded readers without preferences keep the cold-start selector. Context, recent exposure, discovery and diversity still apply.
+
+On eligible new surfaces a nonzero objective enables [automatic learning](operations.md#automatic-dense-first-learning). Alternative scores are recorded privately after selection. During a validated trial or after adoption, VW can retrieve additional candidates from admitted spaces and reorder the pool. The public response stays the same. [Freeze learning](operations.md#freeze-resume-and-rollback) to pin the active version.
+
+Set `feed` in a surface policy to override retrieval. A supplied map selects exactly those spaces, with strictly positive relative weights. Publishing the policy before the corresponding documents is supported. Only registered spaces can be used for query vectors.
 
 ```json
 {

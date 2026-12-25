@@ -85,7 +85,7 @@ The target is at least four stars among movies people actually rated. The global
 
 ## Measure incremental outcomes
 
-No trial is enabled by default. Add an experiment to a new [surface policy](api.md#diversity-and-discovery) with a nonzero weighted objective. Keep the experiment ID unique to the trial. For example, this optional policy fragment allocates a fifth of enrolled actors to greedy selection.
+The following procedure is for a host-defined trial. It disables [automatic VW trials](operations.md#automatic-dense-first-learning) for that revision. Add an experiment to a new [surface policy](api.md#diversity-and-discovery) with a nonzero weighted objective. Keep the experiment ID unique to the trial. For example, this optional policy fragment allocates a fifth of enrolled actors to greedy selection.
 
 ```json
 {
@@ -150,3 +150,11 @@ The gate requires mean recall of at least 95% over all eight cases. For each que
 The default benchmark measures an unseeded dense catalog. Adding `--terms` or `--rows` supplies a fixed temporary query, explicit per-item groups, the specified sparse coordinate count or a matrix of that many 32-dimensional rows. Compare modes on identical shapes and concurrency. The optional `--granite` run includes host encoding in indexing time. Model cache size is reported separately from the service's runtime dependencies.
 
 For mixed feeds, `pair_coverage` is the fraction of pairs sharing an enabled space. Inter-item diversity, maximum similarity and adjacent similarity exclude incomparable pairs. When no comparison is possible these metrics are null. A missing interest comparison alone cannot establish a discovery.
+
+## Verify dense-first retrieval
+
+Run the README adaptive check for validation. After freezing the implementation, repeat with `--split test` and fresh output paths. The fixture contains 16 semantic paraphrases, 16 combinations of two positive and one negative interests, and 16 exact identifier requests. The first eight in each category are for validation. The remainder are for final review. The catalog and some component interests are shared. Grades come from the fixture, with all other documents graded zero.
+
+Compare the resolved default with an explicit dense policy, sparse, phrase MaxSim, equal and 2:1:1 blends, reciprocal rank fusion, random, empty and rotated interests. The feed comparison recomputes grouping per strategy and averages 30 matched draws per case. The interval resamples whole cases within each category. Require exact ordering parity with explicit dense selection, full lists and a positive relevance gap over both interest controls. Inspect losses in `details`. These checks measure authored relevance. They provide no estimates of behavioral lift.
+
+The disposable integration tests exercise shadow evidence, time splits, reader-specific eligibility, automatic trials, all-channel outcome accounting, failed promotion and rollback. Run `uv run --locked --group eval pytest -q tests/test_adaptive.py tests/test_hybrid.py` to repeat them.

@@ -39,6 +39,27 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS policies (
           app TEXT, surface TEXT, revision INTEGER, body TEXT NOT NULL,
           PRIMARY KEY(app,surface,revision));
+        CREATE TABLE IF NOT EXISTS dense_defaults (
+          app TEXT, surface TEXT, PRIMARY KEY(app,surface));
+        CREATE TABLE IF NOT EXISTS adaptive_state (
+          app TEXT, surface TEXT, policy_revision INTEGER,
+          frozen INTEGER DEFAULT 0, last_fit REAL, last_count INTEGER DEFAULT 0,
+          lease TEXT, expires REAL, report TEXT DEFAULT '{}',
+          PRIMARY KEY(app,surface,policy_revision));
+        CREATE TABLE IF NOT EXISTS adaptive_trials (
+          app TEXT, surface TEXT, policy_revision INTEGER, version INTEGER,
+          parent INTEGER, logistic INTEGER, started REAL, ends REAL, horizon REAL,
+          status TEXT, result TEXT DEFAULT '{}',
+          PRIMARY KEY(app,surface,policy_revision,version));
+        CREATE UNIQUE INDEX IF NOT EXISTS one_adaptive_trial
+          ON adaptive_trials(app,surface,policy_revision) WHERE status='running';
+        CREATE TABLE IF NOT EXISTS adaptive_actors (
+          app TEXT, surface TEXT, policy_revision INTEGER, version INTEGER,
+          actor TEXT, enrolled REAL, treatment INTEGER,
+          PRIMARY KEY(app,surface,policy_revision,version,actor));
+        CREATE TABLE IF NOT EXISTS personal_readers (
+          app TEXT, surface TEXT, policy_revision INTEGER, version INTEGER,
+          actor TEXT, PRIMARY KEY(app,surface,policy_revision,version,actor));
         CREATE TABLE IF NOT EXISTS profiles (
           app TEXT, actor TEXT, revision INTEGER, PRIMARY KEY(app,actor));
         CREATE TABLE IF NOT EXISTS decisions (

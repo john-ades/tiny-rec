@@ -4,6 +4,8 @@ Bring your own vectors and tell Tiny Rec what your users value. It returns an or
 
 Your backend runs the embedding models and keeps the source content. Tiny Rec runs locally with SQLite. The service needs no model download, embedding API or GPU.
 
+New feeds start with **dense similarity**. Saves, dislikes and corrections affect the next request. With a nonzero objective and verified reporting, Tiny Rec can learn which signals matter, test a challenger on a subset of readers and adopt it if it wins. [How automatic learning works](docs/operations.md#automatic-dense-first-learning)
+
 ## Try it
 
 From a checkout with [uv](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.11, run a complete recommendation and feedback loop.
@@ -66,22 +68,40 @@ Each item can carry several named parts. Use one versioned `space_id` per compat
 | Matrices of token or patch vectors | Sum of best matches per query row (MaxSim) | [Multivector search](examples/multivector_search.py) |
 | Multiple independent spaces | Weighted scores over matching spaces | [Image, audio and text](examples/multimodal_feed.py) |
 
-Run any example as a module from the checkout. These two commands demonstrate hybrid retrieval and an optional host-side text encoder.
+Run any example as a module from the checkout. The [dense-first example](examples/dense_first.py) encodes a portrait photography query in the host and shows which scores were measured separately from ranking.
 
 ```sh
 uv run --locked python -m examples.hybrid_search
 uv run --locked --group granite python -m examples.granite_embeddings
+uv run --locked --group granite python -m examples.dense_first
 ```
 
-[IBM Granite Embedding](examples/granite_embeddings.py) is one way to produce dense text vectors. Only the optional example and Granite evaluations retrieve the pinned files on first use. The example prints a ready-to-publish JSON document.
+[IBM Granite Embedding](examples/granite_embeddings.py) is one way to produce dense text vectors. Only the optional Granite examples and evaluations retrieve the pinned files on first use. The example prints a ready-to-publish JSON document.
 
-The initial feed combines content, context, exploration and diversity. With real display and action events, [test which signals predict an outcome](docs/evaluation.md#test-retrieval-signals) and optionally [train a Vowpal Wabbit ranker](docs/operations.md#learn-which-signals-predict-an-action). Activation is manual. [Vector contract](docs/api.md#vector-spaces-and-queries) · [OpenAPI](src/tiny_rec/openapi.yaml) · [Upgrading from 0.1](docs/operations.md#upgrading-from-01)
+### Adaptive ranking
+
+A new surface with this policy starts dense-first and can learn from saves.
+
+```json
+{
+  "revision": 1,
+  "actions": {"save": {"kind": "state", "key": "saved", "weight": 1}},
+  "objective": {"action": "save", "window_seconds": 86400}
+}
+```
+
+Send actual displays and token-linked actions, then [attest complete intervals](docs/operations.md#supply-complete-observation-windows). After predictive validation, a randomized trial gives 10% of eligible readers the challenger. Full adoption requires improvement on the host objective across all channels. A small feed can keep using the initial ranking indefinitely.
+
+Existing surfaces retain their defaults. Use `feed.adaptive: false` to keep a new feed fixed, or supply `space_weights` to select the retrieval spaces yourself. [Check model status and freeze or roll back](docs/operations.md#freeze-resume-and-rollback).
+
+ [Vector contract](docs/api.md#vector-spaces-and-queries) · [OpenAPI](src/tiny_rec/openapi.yaml) · [Upgrading from 0.1](docs/operations.md#upgrading-from-01)
 
 ## Check the results
 
 ```sh
 uv run --locked --group eval python -m evals cases --gates evals/gates.json --output cases.json --plot cases.png
 uv run --locked --group eval python -m evals hybrid --gates evals/hybrid-gates.json --output hybrid.json --plot hybrid.png
+uv run --locked --group eval python -m evals adaptive --gates evals/adaptive-gates.json --output adaptive.json --plot adaptive.png
 ```
 
 Use fresh output paths. The [checks](docs/evaluation.md) compare relevant, missing and mismatched interests and measure how well a shortlist preserves exhaustive results. To tell whether recommendations cause more saves, run a [controlled comparison](docs/evaluation.md#measure-incremental-outcomes).

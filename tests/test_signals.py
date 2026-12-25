@@ -30,7 +30,7 @@ def audit(db, key):
     )
 
 
-def populate(db, core, weight=1, repeats=10, *, shared=False):
+def populate(db, core, weight=1, repeats=10, *, shared=False, actors=12):
     engine.write_policy(
         db,
         *SCOPE[:2],
@@ -63,7 +63,7 @@ def populate(db, core, weight=1, repeats=10, *, shared=False):
         )
     db.execute("INSERT INTO coverage VALUES ('host','home',0,10000)")
     for turn in range(repeats):
-        for i in range(12):
+        for i in range(actors):
             key = f"{turn}-{i}"
             body = request(f"reader-{i}", key)
             t = 100 + 10 * turn
