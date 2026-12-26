@@ -1,10 +1,14 @@
 # API setup and usage
 
-Tiny Rec serves trusted application backends. The bearer token selects the app namespace. Within that app, your backend supplies a stable user or guest ID, decides which documents the actor may see, and renders the returned IDs from its own catalog. A **surface** names a feed such as `home` or `related-articles`. Each surface has a versioned policy mapping your action names to their meaning.
+Tiny Rec serves trusted application backends over a compact, five-endpoint HTTP JSON contract ([`openapi.yaml`](../src/tiny_rec/openapi.yaml)) or an equivalent in-process Python API ([`architecture.md`](architecture.md#5-embedded-in-process-python-api)).
+
+The bearer credential selects the isolated **`app` namespace** for every document, vector space, policy, actor profile, impression token, and event ID. Within that namespace, your backend authenticates end users, determines which documents an actor is currently permitted to see, generates vector representations, and renders the returned document IDs from its own primary database. A **surface** names a distinct recommendation placement such as `home`, `search`, or `related-articles`, governed by a versioned policy mapping your application's action names to formal feedback semantics.
+
+---
 
 ## Start the service
 
-From a checkout, use uv with Python 3.11 (or build the repository `Dockerfile` to run inside an isolated Python 3.11 container). The installed service starts offline. Your backend supplies vectors for each item. For existing 0.1 deployments, read the [upgrade notes](operations.md#upgrading-from-01) before starting 1.0.
+From a source checkout, use [`uv`](https://docs.astral.sh/uv/) with **Python 3.11** (or build the repository [`Dockerfile`](../Dockerfile) to run inside an isolated Python 3.11 container on any host). The installed service starts completely offline and requires no model downloads, external APIs, or GPUs. For existing `0.1` deployments, read [Upgrading from 0.1](operations.md#upgrading-from-01) before opening an older database file with `1.0`.
 
 ```sh
 uv sync --locked --no-dev --python 3.11
@@ -12,30 +16,48 @@ mkdir -p .tiny-rec
 (umask 077
 cat > .tiny-rec/guide-credentials.json <<'JSON'
 {
-  "local-demo-token": {"app": "demo", "scopes": ["catalog", "policy", "recommend", "events"]},
-  "local-outcome-token": {"app": "demo", "scopes": ["events", "outcomes"]}
+  "local-demo-token": {
+    "app": "demo",
+    "scopes": ["catalog", "policy", "recommend", "events"]
+  },
+  "local-outcome-token": {
+    "app": "demo",
+    "scopes": ["events", "outcomes"]
+  }
 }
 JSON
 )
 uv run --locked --no-dev tiny-rec serve \
-  --credentials .tiny-rec/guide-credentials.json --db .tiny-rec/quickstart.sqlite
+  --credentials .tiny-rec/guide-credentials.json \
+  --db .tiny-rec/quickstart.sqlite \
+  --host 127.0.0.1 \
+  --port 8000
 ```
 
-You can also pass the credential map as JSON in `TINY_REC_CREDENTIALS`. An explicit `--credentials FILE` takes precedence. Use the literal tokens above for the loopback demo. For your application, generate private tokens for its backend processes and grant each one the scopes it uses. The client sends `Authorization: Bearer TOKEN` on each v1 request.
+### Credentials, Scopes & Transport Limits
 
-The defaults for `serve` are `--host 127.0.0.1`, `--port 8000`, and `--db .tiny-rec/service.sqlite` relative to the working directory. Tiny Rec creates the database and its parent directory on startup. The standalone README demo uses a temporary database. To run it against this server, use `TINY_REC_TOKEN=local-demo-token uv run --locked python examples/first_feed.py` in a second terminal. This writes demo data to your server. On a running server, the API explorer and the machine-readable schema are available directly. [Interactive docs](http://127.0.0.1:8000/docs) · [OpenAPI JSON](http://127.0.0.1:8000/openapi.json).
+Credentials may be supplied via `--credentials FILE` or as a JSON string in the `TINY_REC_CREDENTIALS` environment variable (`--credentials` takes precedence). Startup strictly validates the credential table and exits with code `2` on malformed entries:
 
-| Operation | Scope | Purpose |
+- Each key must be a non-empty string containing **no whitespace** (`Authorization: Bearer <token>`).
+- Each value must specify a non-empty string `"app"` and a list of `"scopes"` drawn from the five valid scopes below.
+- Multiple tokens may map to the same `"app"` with different least-privilege scopes (for example, separating catalog publishers, frontend feed servers, and backend order/outcome webhooks).
+- Request bodies are streamed and capped at **16 MiB** (`16,777,216` bytes) by default (`max_body_bytes` in `create_app`), and all JSON numbers must be finite IEEE-754 values (`NaN` and `Infinity` are rejected with HTTP `400 invalid_json`).
+
+| HTTP Endpoint | Required Scope | Summary |
 | --- | --- | --- |
-| `PUT /v1/surfaces/{surface}/policy` | `policy` | Publish a complete action policy |
-| `PUT /v1/documents/{document_id}` | `catalog` | Publish or replace a document |
-| `POST /v1/recommend` | `recommend` | Request an ordered feed |
-| `POST /v1/events` | `events` | Deliver exposure, feedback, or outcomes. Outcome rows also need `outcomes`. |
-| `DELETE /v1/documents/{document_id}?revision=N` | `catalog` | Withdraw a document |
+| `PUT /v1/surfaces/{surface}/policy` | `policy` | Publish or update a complete surface policy revision |
+| `PUT /v1/documents/{document_id}` | `catalog` | Publish or replace a catalog document and its vector parts |
+| `DELETE /v1/documents/{document_id}?revision=N` | `catalog` | Commit a monotonic withdrawal tombstone |
+| `POST /v1/recommend` | `recommend` | Select an ordered list of eligible document IDs and mint impression tokens |
+| `POST /v1/events` | `events` (+ `outcomes` for outcome rows) | Ingest `$visible` exposures, observations, reversible states, and confirmed outcomes |
+
+When running locally, interactive Swagger UI docs are served at `http://127.0.0.1:8000/docs` and the raw OpenAPI 3.1 schema is served at `http://127.0.0.1:8000/openapi.json`. To run the standalone quickstart script against this running server instead of an ephemeral database, execute `TINY_REC_TOKEN=local-demo-token uv run --locked python examples/first_feed.py` in a second terminal.
+
+---
 
 ## Publish a policy and document
 
-The following shell examples use `curl` and `jq` in one terminal and work with the server from either setup. A Python example covers the same integration flow. [Runnable Python example](../examples/first_feed.py).
+The shell walkthrough below uses `curl` and `jq` against the local server started above (see [`examples/first_feed.py`](../examples/first_feed.py) for an async Python `httpx` equivalent).
 
 ```sh
 API=http://127.0.0.1:8000/v1
@@ -50,27 +72,59 @@ api() {
 }
 ```
 
-Publish the `reading-guide` policy at revision 1. An `opened` observation contributes once per evidence window. A `bookmark` is reversible state. Setting it to `true` records the preference and `false` undoes it. Here a bookmark within a day is the outcome the app would like to predict. An empty `actions` object also supports a feed before you start sending feedback.
+### 1. Surface Policy (`PUT /v1/surfaces/{surface}/policy`)
+
+Every policy write is an **atomic, complete replacement** at a monotonically increasing integer `revision` ($1 \le \text{revision} \le 2^{63}-1$). Replaying the current revision with byte-equivalent JSON is idempotent (`200 OK`); reusing an existing or lower revision with changed content returns `409 revision_conflict`. Previously issued recommendations remain pinned to the policy revision active when they were served so late feedback is always interpreted under its original rules.
 
 ```sh
 api -X PUT "$API/surfaces/reading-guide/policy" --data-binary '{
   "revision": 1,
   "actions": {
     "opened":   {"kind": "observation", "reducer": "presence", "weight": 0.05},
-    "bookmark": {"kind": "state", "key": "saved", "weight": 0.8}
+    "dwell_s":  {"kind": "observation", "reducer": "maximum", "saturates_at": 60, "weight": 0.15},
+    "bookmark": {"kind": "state", "key": "saved", "weight": 0.8},
+    "dismiss":  {"kind": "state", "key": "hidden", "weight": -1.0, "control": "hide"},
+    "imported": {"kind": "outcome", "weight": 1.0}
   },
-  "objective": {"action": "bookmark", "window_seconds": 86400}
+  "context_matches": {
+    "region": {"document_field": "regions", "boost": 0.15}
+  },
+  "objective": {
+    "action": "bookmark",
+    "window_seconds": 86400,
+    "positive_weight_only": false
+  }
 }'
 ```
 
-A state objective tracks the Boolean value across every action that writes the same key. For a rating scale, set `"positive_weight_only": true` inside `objective` to count only a held value written by a positive-weight action. A neutral rating, a dislike or a clear revokes it. Each event keeps the weight from its own policy revision. This option changes the training and evaluation target without changing signed preference weights. It defaults to false and can only be enabled for state objectives.
+#### Action Kinds & Parameters (`actions`)
 
-Publish a document using your host's ID and one or more named vector parts. Each successful write returns `{"revision":1}` once all parts are available for serving. The example marks this article `restricted`, the default visibility.
+Action names are arbitrary non-empty strings chosen by your app (`$visible` is reserved by the system and cannot appear in `actions`). An empty mapping (`"actions": {}`) is valid for pure retrieval/search surfaces. All `weight` values lie in $[-1.0, +1.0]$.
+
+| Action `kind` | Required & Optional Fields | Behavioral Contract |
+| --- | --- | --- |
+| `observation` | `weight`, `reducer` (`"presence"` \| `"maximum"`), `saturates_at` (required iff `reducer == "maximum"`, $> 0$) | Aggregated within a rolling 24-hour window (`86,400s`) per `(app, actor, surface, document_id, action)`. `presence` applies `weight` once per window regardless of repeat pings. `maximum` requires a numeric event `value >= 0` and scales contribution to $\min(\text{value} / \text{saturates\_at}, 1) \times \text{weight}$, updating only when a higher peak arrives in the window. |
+| `state` | `weight`, `key` (string), optional `control` (`"hide"`) | Reversible actor-document preference ordered by monotonic `state_revision` per `(app, actor, document_id, key)`. Event `value: true` activates the state; `value: false` clears it. Multiple actions (e.g., 1–5 star ratings) may share one `key` (`"rating"`). Adding `"control": "hide"` excludes the document from `/v1/recommend` while active, **without erasing its signed `weight`** from similarity scoring. |
+| `outcome` | `weight` | Backend-confirmed conversion or milestone (e.g., completed purchase, retained subscription). Event ingestion requires a token with both `events` and `outcomes` scopes, plus `occurrence_id`, `occurrence_revision`, and `status` (`"confirmed"` or `"retracted"`). |
+
+#### Context Boosts (`context_matches`) & Surface Objective (`objective`)
+
+- **`context_matches`** *(optional)*: Keyed by top-level field names in the recommendation request's `context` object. Each rule specifies `{"document_field": "<metadata_key>", "boost": <0..1>}`. When the request `context[key]` is a string matching a string (or member of a string array) at `document.metadata[document_field]` (case-sensitive), `boost` is added once to the candidate's prior. **Constraint**: The sum of all boosts across `context_matches` must be $\le 1.0$ (or policy publication fails with `400 boost_budget`).
+- **`objective`** *(optional)*: Names the target `action` (must exist in `actions`) and attribution `window_seconds` ($\ge 1$) used for visit scorer training, VW training, and randomized trials.
+  - **`positive_weight_only`** *(boolean, default `false`, valid only when the objective action has `kind: "state"`)*: Tracks state acquisitions across every action sharing the same `key`, counting an end-of-window held state as positive **only** if it was written by an action whose policy `weight > 0`. Neutral (`0`) or negative (`< 0`) rating changes on the same `key` properly revoke a prior positive rating rather than disappearing from history.
+
+### 2. Document Publication (`PUT /v1/documents/{document_id}`)
+
+Publish a complete document at a monotonic `revision` using your host's `document_id`, visibility (`"restricted"` default, or `"public"`), optional free-form JSON `metadata`, and one or more named vector `parts`. A `200 {"revision": N}` response guarantees all vector parts and visibility changes are durable and immediately searchable.
 
 ```sh
 api -X PUT "$API/documents/$DOC" --data-binary '{
   "revision": 1,
   "visibility": "restricted",
+  "metadata": {
+    "cluster": "gardening-seedlings",
+    "regions": ["us-east", "ca"]
+  },
   "parts": [
     {"name": "title", "type": "dense", "space_id": "topics-v1", "vector": [1, 0, 0]},
     {"name": "terms", "type": "sparse", "space_id": "terms-v1", "indices": [5, 9001], "values": [0.4, 2.1]}
@@ -78,102 +132,116 @@ api -X PUT "$API/documents/$DOC" --data-binary '{
 }'
 ```
 
-Send the complete resource on each policy or document update. Retry an identical write at the same revision. For changed content, choose a higher revision. Keep the source documents, model versions and original request bodies in your app. Tiny Rec stores searchable vectors, their layout, metadata, visibility and revision evidence. Retry with the original input, including the order of parts and coordinates. Normalization does not change the fingerprint.
+> [!IMPORTANT]
+> Tiny Rec stores normalized float32/sparse vectors, layout descriptors, visibility, metadata, and SHA-256 request fingerprints — **never raw source text**. Keep your canonical text, raw media, and encoder versions in your host database. When retrying a lost `PUT` at the same `revision`, resend the exact original payload (including part and coordinate order) so the pre-normalization fingerprint matches.
+
+---
 
 ## Vector spaces and queries
 
-An app's first successful publication registers each `space_id` with its representation and, where applicable, its width. This registration survives withdrawal and restart. There is no separate setup call. Reusing a space for an incompatible representation or width returns HTTP 400 and leaves the previous revision intact.
+An application's first successful `PUT /v1/documents/{id}` automatically registers each `space_id` with its representation `type` and vector width. Space registrations persist across document withdrawals and server restarts; there is no separate create-space endpoint. Attempting to publish or query an existing `space_id` with a different representation or vector dimension returns `400 incompatible_space` without modifying existing state.
 
-Choose a distinct ID for each incompatible model, revision, tokenizer, vocabulary or pooling scheme. An image and a caption can share an ID if their encoders align them in the same space. Equal dimensions alone tell you nothing about alignment. Tiny Rec relies on your IDs.
+Encode model lineage directly in `space_id` (for example, `ibm-granite/granite-embedding-97m-multilingual-r2@d0638e6c/cls-l2-512` or `splade-v3-en-2026`). Two models that both emit 384-dimensional vectors are **not** comparable unless trained into a shared aligned space (such as CLIP image/text towers).
 
-| Type | Fields in each part | Contract |
+| Part `type` | JSON Fields | Validation & Scoring Contract |
 | --- | --- | --- |
-| `dense` (default) | `vector` | One nonzero row of finite numbers. The server L2-normalizes it for cosine scoring. |
-| `sparse` | `indices`, `values` | Unique integer IDs from 0 through 2⁶³−1, with equally many finite float32 weights. At least one stored weight must be nonzero. Order is arbitrary. |
-| `multivector` | `vectors` | A nonempty array of nonzero dense rows of the same width. The row count may vary by item and query. Each row is L2-normalized. |
+| `dense` *(default)* | `name`, `space_id`, `vector` | Non-empty 1D array of finite numbers with non-zero Euclidean norm. Overflow-safe L2-normalized to `<f4` on ingest; scored via cosine similarity. |
+| `sparse` | `name`, `space_id`, `type: "sparse"`, `indices`, `values` | Parallel non-empty arrays: unique integers in $[0, 2^{63}-1]$ and finite float32-range weights with at least one non-zero value after float32 conversion. Scored via unnormalized sparse inner product $x = \sum_{t} q_t d_t$, mapped for positive matches via $x / (1 + x)$. |
+| `multivector` | `name`, `space_id`, `type: "multivector"`, `vectors` | Non-empty 2D array ($L \times D$) of finite non-zero rows sharing width $D$ ($L$ may vary freely across documents and queries). Each row is L2-normalized; scored via ColBERT late-interaction MaxSim $\frac{1}{|Q|} \sum_{i=1}^{|Q|} \max_{j=1}^{|D|} \langle q_i, d_j \rangle$. |
 
-Each document part requires `name` and `space_id`. Use several dense parts for independently searchable sections or a single multivector matrix for token-level matching. The host supplies sparse term weights for both sides, including any IDF, length normalization or SPLADE preprocessing. For asymmetric encoders, supply the appropriate query-side output through `seed_vectors`. Build separate spaces if document-to-document feedback would be inappropriate.
+Multiple parts published under the **same** `space_id` on one document (e.g., `title` and `summary` in `topics-v1`) compete by maximum part similarity per reference vector.
 
-A recommendation can include temporary positive examples from any registered space. The shape is the same as document parts, with `name` optional. For example, add this field to a request using the document above.
+### Ephemeral Query Vectors (`seed_vectors`) & Seed IDs (`seed_document_ids`)
 
-```json
-{
-  "seed_vectors": [
-    {"space_id": "topics-v1", "vector": [0.95, 0.05, 0]},
-    {"type": "sparse", "space_id": "terms-v1", "indices": [9001], "values": [1]}
-  ]
-}
-```
+Any `POST /v1/recommend` call may supply request-scoped positive intent alongside (or instead of) stored actor history:
 
-These examples combine with authorized seed IDs and signed historical feedback. They grant no access and do not mutate the profile. A retry must include the same vectors. Only their fingerprint and derived decision evidence persist. Avoid copying sensitive content into metadata, context or logs.
+- **`seed_vectors`**: Array of `SeedVector` objects (identical schema to document `parts`, except `name` is optional) in **already-registered** app spaces. Ideal for search queries, uploaded photo queries ([`examples/query_vectors.py`](../examples/query_vectors.py)), or asymmetric query-tower embeddings.
+- **`seed_document_ids`**: Array of catalog document IDs acting as positive weight-`1.0` examples (e.g., onboarding topic cards or the currently viewed article on a `related-articles` surface). Public documents may act as seeds even when the feed's `eligibility` allowlist restricts display to articles only; restricted documents can only seed a request if included in the request's authorized `allowlist`.
+
+Neither `seed_vectors` nor `seed_document_ids` mutates the actor's persistent profile or grants access to unauthorized items.
 
 ### Combining retrieval methods
 
-The first successful publication of a new app and surface sets its default to dense-first. Any initial revision number works. Pre-upgrade surfaces keep equal weighting when options are omitted, including on later revisions. Each policy is a complete replacement.
+New surfaces created in Tiny Rec `1.0` (and `0.2`) default to **dense-first routing**:
 
-| Optional feed setting | Behavior |
-|---|---|
-| `dense_first: true` | Use dense evidence whenever at least one authorized reference and eligible item share a dense space. |
-| `dense_first: false` | Blend all comparable spaces equally and disable automated updates. |
-| `adaptive: false` | Keep the configured retrieval behavior without automatic learning. |
-| `adaptive: true` | Opt an existing surface into dense-first learning with a nonzero objective. A host experiment, explicit weights or `dense_first: false` take precedence. |
-| `space_weights` | Override the defaults and select a fixed set of spaces. |
+| `feed` Policy Setting | Retrieval & Learning Behavior |
+| --- | --- |
+| `dense_first: true` *(default on new surfaces)* | Uses comparable dense spaces (equally weighted) whenever at least one authorized reference and one eligible document share a dense space; falls back to blending non-dense spaces only when no dense comparison exists in the request. |
+| `dense_first: false` | Blends all comparable spaces equally on every request and disables autonomous VW learning. |
+| `adaptive: true` *(default on new unweighted dense-first surfaces with nonzero `objective`)* | Logs post-selection `shadow_signals` on non-dense spaces and enables off-path VW challenger screening and 14-day 10% randomized trials. Can also opt pre-upgrade surfaces into dense-first adaptive learning. |
+| `adaptive: false` | Keeps dense-first (or configured) retrieval fixed without background training or trials. |
+| `space_weights: {"space-a": 2.0, ...}` | Explicitly selects active spaces and strictly positive relative weights. Overrides `dense_first` and disables autonomous VW trials. |
+| `retrieval_mode: "cascade"` *(default)* \| `"exact"` | Controls whether `multivector` MaxSim scores only a bounded first-stage shortlist (`cascade`) or every comparable eligible document (`exact`). |
 
-A comparable dense score of zero or a negative preference still counts. The initial ranking averages the comparable dense spaces. Other items remain eligible with zero embedding contribution. If there is no dense comparison anywhere in the authorized request, use the existing blend for the entire request. Unseeded readers without preferences keep the cold-start selector. Context, recent exposure, discovery and diversity still apply.
+#### Within-Space & Cross-Space Scoring Mechanics
 
-On eligible new surfaces a nonzero objective enables [automatic learning](operations.md#automatic-dense-first-learning). Alternative scores are recorded privately after selection. During a validated trial or after adoption, VW can retrieve additional candidates from admitted spaces and reorder the pool. The public response stays the same. [Freeze learning](operations.md#freeze-resume-and-rollback) to pin the active version.
+1. **Anisotropy-Calibrated Multi-Interest Pooling**: Within each comparable space, positive similarities are calibrated (removing the 30th-percentile shared cone baseline capped at `0.78` when $N \ge 8$ dense items are eligible) and aggregated across all positive references using 60% peak affinity plus 40% temperature-gated ($\tau = 0.06$) softmax neighborhood support. Collateral-safe negative repulsion subtracts explicit dislike similarity without wiping out orthogonal positive hobbies. (See [Research Foundation §3](research.md#3-multi-interest-geometry--anisotropy-calibrated-hybrid-retrieval) for exact equations.)
+2. **Missing vs. Zero Signals**: Cross-space fusion computes the weighted mean strictly over spaces **comparable** for each candidate. A measured cosine of `0.0` counts toward the denominator; an absent space (e.g., an article without an `audio-v1` part) does not penalize or dilute the candidate's mean across its present spaces. Candidates matching no space remain eligible with `0.0` embedding prior.
+3. **Two-Stage Hybrid Cascade (`cascade` vs. `exact`)**: When `retrieval_mode` is `"cascade"` and eligible catalog size exceeds `B = max(64, limit)`, cheap `dense` and `sparse` signals run first. The reranking union combines the top `B` fused preliminary candidates, the diversity/discovery-aware shortlist, the top `B` items from each individual cheap space, and any multivector-only items lacking cheap signals. Exact `multivector` MaxSim then scores only that union before final fusion and `B`-item pool truncation.
 
-Set `feed` in a surface policy to override retrieval. A supplied map selects exactly those spaces, with strictly positive relative weights. Publishing the policy before the corresponding documents is supported. Only registered spaces can be used for query vectors.
-
-```json
-{
-  "revision": 1,
-  "actions": {},
-  "feed": {
-    "space_weights": {"topics-v1": 2, "terms-v1": 1, "passages-v1": 1},
-    "retrieval_mode": "cascade"
-  }
-}
-```
-
-- Dense retrieval uses cosine. Sparse retrieval sums products of overlapping coordinates without normalizing the supplied weights. MaxSim finds the highest cosine for each query row across a document matrix and sums those maxima. Several parts in one space compete by best matching part per reference.
-- Positive similarities contribute evidence. Sparse scores use `x / (1 + x)` for positive x. MaxSim is divided by query row count. Within each space the prior combines the strongest positive contribution (60%), the weighted sum divided by at least one unit of positive weight (40%), and the strongest negative contribution. A negative action reduces affinity to similar items.
-- The weighted mean uses only comparable spaces per candidate. A comparable zero counts. An absent space does not dilute the mean. With no match the embedding contribution is zero and the item stays eligible. Apply context and recent-exposure adjustments once.
-- In `cascade` mode the shortlist combines the best `max(64, limit)` items from each dense and sparse signal with the preliminary combined order, including diversity and discovery reservations. MaxSim reranks the union. Items with only multivector evidence get direct scoring. With only multivector queries the service scores every comparable eligible item.
-- In `exact` mode every eligible item receives every comparable score. In both modes the final pool for slot selection contains at most `max(64, limit)` candidates. Exact retrieval still allows exploration, diversity and learned ranking. It does not guarantee a deterministic top-K response.
-
-Run `uv run --locked python -m examples.hybrid_search` from the checkout for a complete [hybrid example](../examples/hybrid_search.py). For real text, the [optional IBM Granite encoder](../examples/granite_embeddings.py) runs in the host. It uses the original pinned multilingual 97M revision, CLS pooling, L2 normalization and 512-token truncation. Its `space_id` includes the revision and preprocessing. The core package has no encoder hook.
+---
 
 ## Request a feed
 
-Use `{"mode":"public"}` for all public documents in the app. Use `allowlist` to supply the exact IDs your backend currently authorizes for this actor, including restricted documents. Tiny Rec removes withdrawn documents and active hides from that scope. An empty allowlist yields an empty feed.
+Call `POST /v1/recommend` with a unique `request_id`, an `actor` (`{"kind": "user" | "guest", "id": "..."}`), target `surface`, `limit` (`1..1000`), and `eligibility` scope:
+
+- `{"mode": "public"}`: All live (non-withdrawn) documents with `"visibility": "public"` in this app, minus active actor `hide` states.
+- `{"mode": "allowlist", "document_ids": [...]}`: Only live documents explicitly listed by your backend (which may mix `public` and `restricted` items authorized for this actor), minus active `hide` states. An empty allowlist returns `"items": []`.
 
 ```sh
 REQUEST=$(jq -n --arg id "$RUN_ID" --arg doc "$DOC" '{
-  request_id: $id, actor: {kind: "user", id: "reader-7"},
-  surface: "reading-guide", limit: 1,
-  eligibility: {mode: "allowlist", document_ids: [$doc]}
+  request_id: $id,
+  actor: {kind: "user", id: "reader-7"},
+  surface: "reading-guide",
+  limit: 5,
+  eligibility: {mode: "allowlist", document_ids: [$doc]},
+  context: {region: "us-east"},
+  history_complete: false
 }')
 FEED=$(api -X POST "$API/recommend" --data-binary "$REQUEST")
 printf '%s\n' "$FEED" | jq .
 ```
 
-The response contains up to `limit` items (`1` through `1000`), best first. Request JSON bodies default to a 16 MiB limit. Render the document for each returned ID. Retain the decision's policy revision and each displayed item's impression token so later feedback can be attributed to the correct decision. IDs, tokens, and revision numbers below illustrate the response shape.
+### `RecommendRequest` Field Reference
+
+| Field | Type | Required | Description |
+| --- | --- | :---: | --- |
+| `request_id` | `string` ($\ge 1$ char) | Yes | Client-generated idempotency key unique within `app`. Replays exact response for 24h while items remain eligible at pinned revisions. |
+| `actor` | `{"kind": "user"\|"guest", "id": string}` | Yes | Qualified identity (`user:<id>` and `guest:<id>` maintain separate profiles). Keep stable across surfaces within an app. |
+| `surface` | `string` | Yes | Target surface name (must have a published policy). |
+| `limit` | `integer` (`1..1000`) | Yes | Maximum number of ranked items to return. |
+| `eligibility` | `object` | Yes | `{"mode": "public"}` or `{"mode": "allowlist", "document_ids": [...]}` (unique IDs). |
+| `seed_document_ids` | `string[]` | No | Request-scoped positive example IDs (unique; must be `public` or in `allowlist`). |
+| `seed_vectors` | `SeedVector[]` | No | Request-scoped positive query vectors in registered spaces. |
+| `context` | `object` | No | Arbitrary JSON object. String fields named in `context_matches` add boosts and feed VW shared features (`|s`). |
+| `min_profile_revision` | `integer` ($\ge 0$) | No | Read-your-writes consistency watermark; returns `503 profile_watermark_unavailable` if stored profile revision is lower. |
+| `history_complete` | `boolean` (default `false`) | No | Host attestation that the actor's prior app-wide `$visible` history is complete (used by offline discovery/serendipity evaluators). |
+| `session_id` | `string` | No | Optional client session identifier. |
+
+### `RecommendResponse` Schema
 
 ```json
 {
-  "decision_id": "decision-example",
+  "decision_id": "9xK2mQpL0vR4nT8wY1zB3cD5",
   "policy_revision": 1,
   "profile_revision": 0,
-  "items": [{"document_id": "seedlings-example", "document_revision": 1, "impression_token": "token-example"}]
+  "items": [
+    {
+      "document_id": "seedlings-4f8c...",
+      "document_revision": 1,
+      "impression_token": "mN7pQ2rS9tV4wX8yZ1aB3cD6eF0gH5jK"
+    }
+  ]
 }
 ```
 
-An actor may have `kind` set to `user` or `guest`. For first-visit personalization, send `seed_document_ids` with the request or record a signup choice as a state event. A public topic card can supply interest even when the allowlist contains only articles. Optional `context` fields can match document metadata through rules in the policy. To read your latest feedback, use the event response's `profile_revision` as `min_profile_revision` on the next recommendation. [Recommendation request schema](../src/tiny_rec/openapi.yaml).
+Retain `policy_revision` and each card's `impression_token` in your rendering layer so actual viewport exposures and card interactions can be linked back to this decision.
+
+---
 
 ## Report exposure and feedback
 
-Send `$visible` when a card actually appears. Send `opened` when the reader opens it. A feed response alone establishes an assignment. This example represents a reader who saw and opened the first article. It uses the actual item token and policy revision from `FEED`. Keep the generated `BATCH` intact for retries.
+A `/v1/recommend` response records an **assignment**, not an exposure. Send `$visible` when a card actually enters the user's viewport (e.g., $\ge 35\%$ visible), and attach the card's `impression_token` to downstream interactions originating from that card. Omit `impression_token` for organic actions taken outside recommendation cards (such as direct URL visits, search-by-ID, or edits from an account history page).
 
 ```sh
 AT=$(uv run --locked --no-dev python -c 'from datetime import UTC, datetime; print(datetime.now(UTC).isoformat())')
@@ -181,89 +249,126 @@ BATCH=$(jq -n --arg at "$AT" --arg id "$RUN_ID" --argjson feed "$FEED" '
   $feed.items[0] as $item |
   {document_id: $item.document_id, impression_token: $item.impression_token,
    occurred_at: $at} as $common |
-  {actor: {kind: "user", id: "reader-7"}, surface: "reading-guide",
-   policy_revision: $feed.policy_revision, events: [
-     ($common + {event_id: ($id + "-seen"), action: "$visible"}),
-     ($common + {event_id: ($id + "-open"), action: "opened", visit_id: ($id + "-visit")})
-   ]}')
+  {
+    actor: {kind: "user", id: "reader-7"},
+    surface: "reading-guide",
+    policy_revision: $feed.policy_revision,
+    events: [
+      ($common + {event_id: ($id + "-seen"), action: "$visible"}),
+      ($common + {event_id: ($id + "-open"), action: "opened", visit_id: ($id + "-visit")}),
+      ($common + {event_id: ($id + "-save"), action: "bookmark", value: true, state_revision: 1})
+    ]
+  }')
 api -X POST "$API/events" --data-binary "$BATCH" | jq .
 ```
 
-A successful batch returns a `profile_revision` and one result per event in input order. Inspect every row, including when HTTP returns 200. An example response follows.
+### `Event` Payload Variants by Action Kind
 
-```json
-{
-  "profile_revision": 1,
-  "results": [
-    {"event_id": "example-seen", "status": "accepted"},
-    {"event_id": "example-open", "status": "accepted"}
-  ]
-}
-```
+All events require `event_id` (immutable app-unique ID), `action`, `document_id`, and RFC 3339 `occurred_at` (include timezone and fractional seconds; timestamps $> 1\text{s}$ ahead of server clock are rejected as `future_event`, and token-linked events predating their decision are rejected as `invalid_attribution`).
 
-| Row status | What the host should do |
-| --- | --- |
-| `accepted` | Mark the event delivered. |
-| `duplicate` | An identical event was already recorded. Mark delivery complete. |
-| `ignored` | Inspect `code`. Examples include an unmapped action or a state revision that a newer one superseded. |
-| `rejected` | Inspect `code` and correct the affected row. Valid siblings were processed. |
+1. **Viewport Exposure (`action: "$visible"`)**: Requires `impression_token`. Does not alter `profile_revision` on its own, but anchors exposure fatigue, novelty, and outcome attribution windows.
+2. **Observation (`kind: "observation"`)**: Optional `impression_token` and `visit_id` (connects multiple observations from one page view for the 10-second visit scorer). Requires nonnegative numeric `value` when `reducer == "maximum"`.
+3. **Reversible State (`kind: "state"`)**: Requires Boolean `value` (`true` to set, `false` to clear) and integer `state_revision` ($\ge 1$). Optional `impression_token`.
+4. **Confirmed Outcome (`kind: "outcome"`)**: Requires bearer token with `outcomes` scope, `occurrence_id`, integer `occurrence_revision` ($\ge 1$), and `status` (`"confirmed"` or `"retracted"`). Optional `impression_token`.
 
-Use timestamps with a timezone and fractional seconds. Token-linked activity before the decision is rejected as `invalid_attribution`. A linked action at the exact display timestamp can receive credit. For organic activity, omit the impression token. For card activity, the token must match the app, actor, surface, document, and decision's policy revision. Use a stable `visit_id` to connect observations from the same visit. A delivered event ID identifies an immutable payload within its app.
+### Row-Level `EventBatchResponse` Handling
 
-A state event such as `bookmark` needs a Boolean `value` and a `state_revision`. To undo the bookmark, send a new event ID, `false`, and a higher revision for that actor, document, and state key. For a backend-confirmed outcome such as a completed import, map the action as `{"kind":"outcome","weight":1}`. Deliver it with a token holding the `events` and `outcomes` scopes, an `occurrence_id`, an `occurrence_revision`, and `status` set to `confirmed`. A retraction uses the same occurrence ID, a higher revision, and `retracted`.
+HTTP `200` returns the actor's committed `profile_revision` alongside one status object per submitted event in input order. **Always inspect per-row `status`**:
+
+| Row `status` | Possible `code` Values | Meaning & Client Action |
+| --- | --- | --- |
+| `accepted` | *(omitted)* | Event committed. Pass returned `profile_revision` as `min_profile_revision` on the next `/v1/recommend` call for read-your-writes consistency. |
+| `duplicate` | *(omitted)* | Identical `event_id` + payload already committed. Mark delivery complete. |
+| `ignored` | `unknown_action`, `state_already_superseded`, `occurrence_already_superseded` | Recorded as non-effective (`effective = 0`). No retry needed unless action mapping was unintended. |
+| `rejected` | `event_id_conflict`, `invalid_attribution`, `unknown_document`, `future_event`, `invalid_state`, `state_revision_conflict`, `untrusted_outcome`, `invalid_outcome`, `occurrence_binding_conflict`, `occurrence_revision_conflict`, `invalid_observation` | Row failed domain or authorization checks and was **not** written; valid siblings in the same batch were still committed. Fix producer bug before retrying with a corrected payload/ID. |
+
+---
 
 ## Withdraw a document
 
-Withdraw the example article at revision 2. The response is `{"revision":2}`. Repeating the deletion is safe. The stored withdrawal prevents an older document update from restoring the article.
+Withdraw a document by passing a monotonically higher `revision` to `DELETE /v1/documents/{document_id}?revision=N`:
 
 ```sh
 api -X DELETE "$API/documents/$DOC?revision=2"
 ```
 
+Withdrawal commits a durable tombstone (`{"revision": 2}`), increments the app's catalog generation, and immediately excludes the document from `/v1/recommend` (and invalidates 24-hour idempotent replays containing that document). Repeating the same tombstone revision is idempotent, and pre-arrival tombstones prevent delayed older writes (`revision <= 2`) from resurrecting withdrawn content. Historical token-linked events on already-served impressions remain deliverable after withdrawal.
+
+---
+
 ## Handle request errors and retries
 
-Request errors have a JSON `code` and `message`. For a lost response, retry the original write, recommendation, or event batch with its original IDs and payload. Start a new recommendation with a fresh `request_id`.
+All non-2xx HTTP responses return `{"code": "<machine_code>", "message": "<explanation>"}`:
 
-| HTTP | Example code | How to respond |
-| --- | --- | --- |
-| 400 | `invalid_request` | Correct the body. An invalid event batch schema fails before any rows are written. |
-| 401 / 403 | `unauthenticated` / `forbidden` | Check the bearer token and its operation scopes. A missing `outcomes` scope on an otherwise authorized event batch is a row-level rejection. |
-| 404 | `unknown_surface` | Publish the policy under the same app and surface. |
-| 409 | `revision_conflict` / `unknown_policy_revision` | Reconcile the resource revision or send the policy revision pinned to the decision. |
-| 409 | `idempotency_conflict` / `decision_superseded` | Changed request inputs need a new ID. A matching retry returns its original feed for up to 24 hours while its items keep their eligibility and revisions. Request a fresh decision after expiry, withdrawal, or supersession. |
-| 400 | `vectors_required` / `invalid_vector` / `incompatible_space` | Encode in the host, fix the values or use a registered compatible query space. |
-| 503 | `profile_watermark_unavailable` | Retry after the requested profile revision becomes available. |
+| HTTP Status | `code` | Cause & Recommended Recovery |
+| :---: | --- | --- |
+| `400` | `invalid_json` | Malformed UTF-8/JSON or non-finite numbers (`NaN`, `Infinity`). Fix serializer. |
+| `400` | `payload_too_large` | Body exceeds `max_body_bytes` (default `16 MiB`). Split event batches or prune oversized metadata. |
+| `400` | `invalid_request` / `invalid_revision` | OpenAPI schema violation (e.g., `limit > 1000`, missing required fields, bad revision query param). |
+| `400` | `vectors_required` | Legacy `"text"` part sent on a new document revision. Encode vectors in the host first. |
+| `400` | `invalid_vector` | Zero-norm vector, duplicate/negative sparse indices, or empty sparse weights. |
+| `400` | `incompatible_space` | Reusing a registered `space_id` with a different `type` or vector dimension, or querying an unregistered space, or using reserved `__tiny_rec_legacy_384__`. |
+| `400` | `unknown_objective` / `invalid_objective` / `boost_budget` / `invalid_experiment` / `invalid_feed` | Policy invariant violation (unmapped objective, `positive_weight_only` on non-state action, $\sum \text{boost} > 1$, experiment without nonzero objective, or `strict: true` with `diverse: false`). |
+| `401` | `unauthenticated` | Missing or unrecognized `Authorization: Bearer <token>` header. |
+| `403` | `forbidden` | Valid token lacks the endpoint's required scope (`catalog`, `policy`, `recommend`, `events`). |
+| `404` | `unknown_surface` | Surface has no published policy in this `app` namespace. Publish a policy first. |
+| `409` | `revision_conflict` | Document or policy `revision` is older than current state, or equals current revision with different content. |
+| `409` | `unknown_policy_revision` | Event batch references a `policy_revision` that does not exist on a known surface. |
+| `409` | `idempotency_conflict` | Reused `request_id` on `/v1/recommend` with altered request parameters. Mint a fresh `request_id`. |
+| `409` | `decision_superseded` | Matching `request_id` retry arrived after 24h expiry, or a previously returned item was withdrawn, hidden, de-authorized, or updated to a newer `document_revision`. Re-issue with a fresh `request_id`. |
+| `503` | `profile_watermark_unavailable` | Stored actor `profile_revision` is below requested `min_profile_revision`. Retry once event commit completes. |
+| `503` | `unavailable` | SQLite write lock contention exceeded `busy_timeout`. Safe to retry with the **exact same IDs** and payload. |
 
-For the full wire format, use the contract served by the running installation. For decision inspection and model management, use the local CLI. [OpenAPI contract](../src/tiny_rec/openapi.yaml) · [Operations guide](operations.md).
+---
 
 ## Diversity and discovery
 
-An optional `feed` object in a surface policy controls selection. These are the defaults even for policies written before the upgrade. Existing idempotent requests still replay their original eligible response. Use a new policy revision to change settings.
+An optional `feed` object in `PUT /v1/surfaces/{surface}/policy` configures candidate clustering, repetition avoidance, unseen preference, exploration quotas, and retrieval routing:
 
 ```json
 {
   "revision": 2,
   "actions": {
     "open": {"kind": "observation", "reducer": "presence", "weight": 0.1},
-    "save": {"kind": "state", "key": "saved", "weight": 1}
+    "save": {"kind": "state", "key": "saved", "weight": 1.0}
   },
   "objective": {"action": "save", "window_seconds": 86400},
   "feed": {
-    "diverse": true, "strict": false, "prefer_unseen": true,
-    "cluster_field": "cluster", "similarity": 0.9,
-    "interest_similarity": 0.8, "exploration": 0.2,
-    "recent_seconds": 604800, "fresh_seconds": 604800
+    "dense_first": true,
+    "adaptive": true,
+    "retrieval_mode": "cascade",
+    "diverse": true,
+    "strict": false,
+    "prefer_unseen": true,
+    "cluster_field": "cluster",
+    "similarity": 0.9,
+    "interest_similarity": 0.8,
+    "exploration": 0.2,
+    "recent_seconds": 604800,
+    "fresh_seconds": 604800
   }
 }
 ```
 
-- Each nonempty string at the configured metadata field is an explicit group. Other documents compare normalized representatives within shared active spaces. Use the mean dense row, pooled multivector rows or summed sparse coordinates, then normalize and weight shared comparisons. Unrelated spaces have unknown similarity. In ID order, a document joins the closest existing inferred representative above the inclusive cosine threshold, or starts a new group. A cancelling mean uses the first row. Explicit and inferred groups have separate namespaces. Assign every variant a consistent group when exact deduplication matters.
-- Clusters are computed after authorization and hides. Membership can change across eligible sets and catalog revisions. The server stores a compressed snapshot of IDs, revisions, groups and first publication times per distinct eligible inventory. Inferred grouping has worst-case quadratic cost on a new inventory. Large catalogs and highly variable allowlists benefit from host groups.
-- The default selector covers distinct clusters first. It avoids adjacent repeats and near-duplicate pairs when possible. When distinct inventory runs out it fills remaining slots from the least-used remaining clusters. Use `strict: true` for a hard one-item-per-group cap even if it shortens the list. The cap applies to clusters, not every pair across cluster boundaries. Disable `diverse` only with `strict: false`.
-- Within feasible choices the selector prefers items the reader has neither seen, interacted with nor supplied as examples. It falls back to unshown items first. To exclude a seed entirely, leave it out of the allowlist. Recent exposure also lowers the prior by 0.35. Set `prefer_unseen: false` to remove these preferences. A new revision of an existing ID retains its history. The freshness clock uses first publication to this service. Older documents with no such timestamp have unknown age.
-- For discovery, `exploration` sets a target share rounded to the nearest slot, halves up. The selector leads with familiar interests while there is room. It tries a new item outside those interests when matches run out or the remaining slots are needed to meet the target. Availability can limit the mix. Zero turns off these topic preferences.
-- Without a trained model, each choice takes the highest content score 85% of the time and samples uniformly from the allowed choices 15% of the time. Ties inherit a request-specific shuffle. An activated Vowpal Wabbit (VW) policy replaces that draw. Both paths record the probability of the actual choice, conditional on the shortlist and earlier picks.
-- Send `history_complete: true` in a recommendation request only if the actor's prior app-wide display history is complete. The selector can use recorded history either way. The evaluator distinguishes absence from logs from verified unseen status. Report actual displays with `$visible`. Use a stable actor identity across surfaces within an app.
-- For opt-in randomized controls, see [Evaluation guide](evaluation.md#measure-incremental-outcomes). Controls can intentionally bypass the treatment's diversity and novelty rules. Every arm retains authorization, hides, withdrawal and retry checks.
+### Complete `feed` Settings Reference
 
-The external response schema is unchanged. The local `inspect` command exposes decision details. Treat its output and SQLite backups as sensitive because they include document identifiers and behavior history.
+| Parameter | Default | Range / Enum | Effect on Shortlisting & Slot Selection |
+| --- | :---: | --- | --- |
+| `dense_first` | `true` *(new)* | `boolean` | Route via comparable dense spaces initially; falls back when no dense match exists. |
+| `adaptive` | `true` *(new)* | `boolean` | Enable shadow signal measurement and background VW trial lifecycle when a nonzero `objective` is set. |
+| `space_weights` | *(omitted)* | `{space_id: >0}` | Fixed relative weights overriding `dense_first` and disabling `adaptive` automation. |
+| `retrieval_mode` | `"cascade"` | `"cascade"` \| `"exact"` | Shortlist before MaxSim (`cascade`) vs. exhaustive MaxSim over all eligible items (`exact`). |
+| `diverse` | `true` | `boolean` | Round-robin across distinct clusters first, avoid adjacent cluster repeats, and separate cross-cluster pairs $\ge \text{similarity}$. |
+| `strict` | `false` | `boolean` | Hard cap of 1 item per cluster (may return fewer than `limit` items). Requires `diverse: true`. |
+| `prefer_unseen` | `true` | `boolean` | Prefer items neither seen (`$visible`), interacted with, nor passed as `seed_document_ids`, and subtract `0.35` from the prior of items shown within `recent_seconds`. |
+| `cluster_field` | `"cluster"` | non-empty `string` | Top-level `metadata` key for explicit host grouping (`tag:<value>`). Items without a string tag join the nearest inferred leader (`doc:<id>`) at cosine $\ge \text{similarity}$ in ID order. |
+| `similarity` | `0.9` | `[0.0, 1.0]` | Inclusive cosine threshold for inferred leader clustering and cross-cluster near-duplicate suppression. |
+| `interest_similarity` | `0.8` | `[0.0, 1.0]` | Inclusive cosine threshold (or matching cluster) classifying a candidate as matching a known positive interest vs. `unexpected` discovery. |
+| `exploration` | `0.2` | `[0.0, 1.0]` | Target share of slate slots (`floor(size * exploration + 0.5)` when positive interests exist) reserved for unseen, `unexpected` discovery candidates scored with an MMR diversity penalty (`-0.20 * max(0, prefix_sim)`). `0` disables interest/discovery slot partitioning. |
+| `recent_seconds` | `604800` *(7d)* | integer $\ge 1$ | Lookback window for the `-0.35` recent-exposure prior deduction and `recent_similarity` novelty tracking. |
+| `fresh_seconds` | `604800` *(7d)* | integer $\ge 1$ | Window from first `published` timestamp within which items are annotated `fresh: true` for diagnostics. |
+
+### Slot Sampling & Host-Defined Controlled Experiments (`experiment`)
+
+- **Plausible-Rival Sampling & Propensities**: Without an active VW CCB policy, each slot constructs its feasible candidate mask, filters out disliked (`prior < 0`) candidates when non-negative options exist, narrows exploration to plausible rivals within `0.25` utility of the slot leader (preserving at least `3` choices when available), selects the highest-scoring candidate **85%** of the time, and samples uniformly from the plausible mask **15%** of the time ($\epsilon = 0.15$). An activated VW CCB model replaces that draw with `--ccb_explore_adf`. Both paths record the exact conditional probability and hex `support` bitmask in `decisions.audit`.
+- **Host-Configured A/B Controls (`experiment`)**: Adding an `experiment` block (`id`, `control_fraction` in $(0, 1)$, `window_seconds`, and `control` in `{"greedy", "unconstrained", "random", "recent", "popular", "context", "no_feed"}`) deterministically hashes actors into treatment vs. control on their first decision (disabling automatic VW trials on that revision). Every control arm still enforces `eligibility`, withdrawals, active `hide` states, and `request_id` idempotency. Note that `"no_feed"` intentionally returns `"items": []` to measure incremental lift over showing no recommender at all; see [Measure incremental outcomes](evaluation.md#measure-incremental-outcomes).

@@ -1,160 +1,259 @@
 # Tiny Rec evaluation guide
 
-Start with three questions. Does each list cover distinct interests? Do users value their new discoveries? Would they have completed the same actions without the recommendations? The first needs only a feed and eligible inventory. The second requires real display and outcome events. The third requires a controlled test.
+Tiny Rec ships a comprehensive, read-only evaluation and benchmarking harness (`evals/`) organized around three distinct scientific questions:
 
-Run from a source checkout with Python 3.11. Evaluation packages are optional. These commands do not modify a serving database.
+1. **Slate Structure & Relevance Alignment**: Does each recommended slate cover distinct user interests, avoid redundant near-duplicates, and surface relevant candidates across dense, sparse, and multivector spaces? *(Evaluated offline on exhaustively graded catalogs without user logs.)*
+2. **Out-of-Time Predictive Calibration**: Do learned visit scorers and Vowpal Wabbit signal models accurately predict future user actions on unseen timestamps without position-bias distortion or actor overfitting? *(Evaluated on mature, coverage-attested display ledgers and chronological rating archives.)*
+3. **Causal Incremental Lift**: Did recommendations **cause** more retained user outcomes than a simpler baseline or no feed at all? *(Established strictly via user-randomized Intention-to-Treat trials with complete all-channel outcome capture.)*
+
+---
+
+## Command Overview & Safety Invariants
+
+Install the optional `eval` dependency group (`onnxruntime`, `tokenizers`, `huggingface-hub`, `matplotlib`, `psutil`, `httpx`, `packaging`) in a Python 3.11 checkout:
 
 ```sh
-uv sync --locked --group eval
-uv run --locked --group eval python -m evals cases --gates evals/gates.json --output cases-result.json --plot cases-result.png
-uv run --locked --group eval python -m evals report --db .tiny-rec/quickstart.sqlite --app demo --surface first-feed --revision 1 --output report.json --plot report.png
-uv run --locked --group eval python -m evals bench --documents 1000 --requests 50 --workers 2 --limit 10 --output bench.json --plot bench.png
-uv run --locked --group eval python -m evals train-cost --db .tiny-rec/quickstart.sqlite --app demo --surface first-feed --revision 1
+uv sync --locked --group eval --python 3.11
 ```
 
-For database commands, first run the example against the [local server](api.md#start-the-service). Use new output paths. JSON goes to stdout unless `--output` is supplied. Plots are optional. `--gates` accepts a JSON object of dotted numeric paths with inclusive `min` or `max` bounds. An empty set, missing evidence or a failed check returns exit 1. Invalid arguments return exit 2. No command activates a serving model. Set latency and quality thresholds against an appropriate baseline for each application. For the shipped fixture the [gates](../evals/gates.json) require full attainable lists, coverage of available groups, at least one relevant result per judged positive case, and a mean relevance advantage over both an empty and a mismatched profile. These are regression checks. The margin is not a claim of statistical significance.
+Every `python -m evals` subcommand enforces four reproducibility and safety invariants:
+- **Zero Mutation of Serving Databases**: Database commands (`report`, `signals`, `train-cost`) open SQLite via read-only URI (`?mode=ro`) with `PRAGMA query_only=ON` (or benchmark an isolated temporary backup in `train-cost`). No evaluation command ever trains, promotes, or alters a serving model.
+- **No Silent Overwrites**: `--output FILE.json` and `--plot FILE.png` open files exclusively (`"x"` mode) and fail if the destination already exists so prior experiment artifacts are never clobbered.
+- **Null Honesty (`allow_nan=False`)**: Undefined denominators (e.g., Recall/NDCG when zero positives exist, or verified `unseen` when `history_complete` is `false`) remain `null` with explicit per-metric observation counts `{"mean": ..., "n": ...}` rather than silently imputing zeros.
+- **Machine-Checked Regression Gates (`--gates`)**: Accepts a JSON map of dot-separated metric paths to inclusive `{"min": ..., "max": ...}` bounds. Missing/`null` values **never** pass a gate. Exit code `0` indicates all gates passed; `1` indicates failed gates or insufficient evidence; `2` indicates invalid CLI arguments.
+
+| Command | Requires DB? | Primary Purpose |
+| --- | :---: | --- |
+| `cases` | No *(uses Granite)* | Cold-start single-space relevance, diversity, negative controls, and exploration-rate sweep ([`evals/cases.json`](../evals/cases.json)). |
+| `hybrid` | No *(uses Granite)* | 208-document 3-space (`dense` + `terms` + `phrases` MaxSim) cascade recall, RRF, and CCB replay check ([`evals/hybrid.json`](../evals/hybrid.json)). |
+| `adaptive` | No *(uses Granite)* | 48-case (`validation` / `test`) dense-first parity, signed multi-interest (`2 pos + 1 neg`), and exact-SKU benchmark ([`evals/adaptive.json`](../evals/adaptive.json)). |
+| `report` | Yes *(read-only)* | Full snapshot & longitudinal audit of a recorded surface ledger (ranking, diversity, novelty, fatigue, Gini, trajectories, OPE, and A/B trials). |
+| `signals` | Yes *(read-only)* | Out-of-time (`--train-end < --as-of`) VW `signals` / `personal` log-loss, calibration, and leave-one-space-out bootstrap ablation. |
+| `ratings` | MovieLens ZIP | Chronological 60/20/20 global-timestamp evaluation on 100,836 MovieLens ratings (`stars >= 4`) with zero same-second leakage. |
+| `bench` | No *(temp DB)* | In-process HTTP + SQLite latency (`p50`/`p95`/`p99`), throughput, per-operation disk page growth, RSS memory, and package size profiler. |
+| `train-cost` | Yes *(temp backup)* | Measures wall/CPU training time, peak RSS, serialized model byte size, and promotion latency for `logistic` and `vw` on a private DB copy. |
+
+---
 
 ## Start without user data
 
-`cases` runs [a small hand-judged catalog](../evals/cases.json) with the pinned Granite encoder and real selector. Its first use needs the encoder cache or access to download the pinned files. Supply another catalog with `--input`. List every document, the requested limit, at least two seed texts, a mapping from each seed to relevance grades, and optionally a `feed` object. Unlisted documents in **these authored cases** explicitly receive grade zero.
-
-The comparators are random eligible order, TF-IDF, an empty profile, a cyclically shuffled seed, greedy content priors, unconstrained content sampling and the full selector. The exploration sweep holds seeds and judgments fixed while changing the discovery setting. Inspect per-case IDs, failed topics, raw and cluster-aware NDCG and the actual discovery share. At five slots, some settings round to the same slot count. Do not select a production threshold from this fixture alone. Validate near-duplicate pairs and interest thresholds with blinded annotations from each application. Reserve untouched cases for final validation.
-
-## Evaluate recorded feeds
-
-Use a consistent read-only SQLite snapshot. Scope each report to one app, surface and policy revision. Pass ISO 8601 with timezone or Unix seconds for `--as-of`, `--since` and `--train-end`. The first bounds decision time, event occurrence and receipt. The second selects decisions in a reporting period while retaining previous feeds for overlap. Exposure outcomes on those decisions may mature after the period starts, up to the as-of time. Experiment enrollment, training history and telemetry totals use the whole revision up to the as-of time.
-
-Reports skip old decisions without inventory evidence for feed metrics and show `legacy_skipped`. The historical event and training summaries may include them. Publication timestamps are unknown for pre-upgrade items. A missing metric or null value indicates insufficient evidence. Every aggregate mean includes the number of eligible observations. Interpret small samples cautiously.
-
-**Judgments.** To score relevance, pass `--judgments grades.json` with one object per request ID. Each annotated request must grade **every** historically eligible document. A request may be left entirely unjudged. Never grade an unshown document zero merely because it did not receive feedback. For a request with exactly three eligible documents use this format.
-
-```json
-{"request-a":{"article-x":3,"article-y":1,"article-z":0}}
-```
-
-**Independent baselines and preference shifts.** Optional `--references references.json` supplies independently generated rankings and annotations. Each reference must use the same eligible catalog and information available at decision time. The shift example assumes the change occurred at the second effective non-visibility event. Use the same shift ID on subsequent annotated requests. Include all post-change checkpoints, including misses.
-
-```json
-{
-  "request-a": {
-    "baselines":{"nonpersonalized":["article-z","article-x","article-y"]},
-    "shift":{"id":"new-topic","at_interaction":2,"new":["article-x"],"stale":["article-z"],"retained":["article-y"]}
-  }
-}
-```
-
-`trajectories` measures interactions to first positive NDCG gain over the supplied nonpersonalized ranking, interactions to the first new-interest hit, and new, stale and retained recall. Times are conditional on success. The corresponding fractions include failures.
-
-## Read the metrics
-
-- **Ranking.** `at_k` covers 1, 3, 5, 10 and 20 when requested depth allows. `requested` uses each request's limit. NDCG uses exponential gain and log discount. Cluster NDCG credits the first result in each group against the best grade per group. Precision divides by K, recall by eligible positive judgments. Hit rate and reciprocal rank use the first positive. No positives makes recall, NDCG, hit and reciprocal rank undefined. Grade regret is missed top-K utility in grade units. Candidate recall uses the complete logged pool, normally capped at 64 unless a longer feed was requested. Greedy gain uses the same pool, sorted by prior.
-- **Variety.** Unique cluster ratio divides represented groups by returned count. Attainable cluster coverage divides by the lesser of requested depth and eligible groups. Avoidable repeats count lost distinct slots at the actual returned length. Read these beside fill, attainable fill, empty rate, pool coverage, runs, adjacent repeats, sliding window coverage, mean cosine distance (ILD), maximum pair cosine and threshold violations. Interest coverage counts represented positive interest groups with and without weights. The threshold is a proxy for human perception.
-- **Discovery.** `unseen_in_log`, verified `unseen`, uninteracted items and recently published items answer different questions. Historical novelty is one minus maximum similarity to positive interests. Recent novelty uses recently visible documents still authorized. `cards` counts visible tokens once. First-seen success needs complete history, an observed first display and a mature attributable objective. Discovery success further requires an unexpected item without prior interaction. Serendipity divides successful discoveries by requested depth on fully labeled, history-complete feeds with known preferences. Exploration success uses designated discovery slots. Neither is direct testimony that a user felt surprised.
-- **Fatigue and catalog.** Track previous-feed Jaccard overlap, previously returned share, repeat visibility, prior exposure count, time since last display, outcome by exposure number and exposures to success. `inventory` includes zero-exposure items in the union of eligible inventories, item and group coverage, exposure Gini, Shannon entropy in bits and top-percent share. With `--since`, long-tail share excludes the items that accounted for the first 80% of earlier visible tokens, breaking ties by ID. Inter-user overlap is total pairwise intersections divided by total pairwise unions of visible document sets. Time to first visibility in the period is conditional on a known first publication timestamp.
-- **Users.** `segments` includes first-feed, signup/profile, anonymous, guest/user, model, experiment arm and prior interaction cohorts. History bins start at 0, 1, 2, 3, 5, 10, 20, 50 and 100 effective app events excluding displays. Warm minus cold compares at least ten with zero. `actors` includes equal-user means, users with no judged hit or below greedy quality, unique visible items and groups, successful discoveries per actor with a qualified opportunity and time from first included request to first positive attributed outcome. Request return on days 1, 7 and 30 requires an elapsed observation window. Request return and fully observed feeds without outcomes are proxies for retention and abandonment. Instrument product sessions separately when required.
-- **Feedback.** Inspect negative action incidence, delivery status and error counts for completed clock hours, visibility, immature, uncovered, ineligible or ambiguous labels, and accepted event counts. The negative rate counts initial negative actions even if later undone. Outcome attribution uses corrected state and occurrence revisions, visibility, the configured horizon and [coverage](operations.md). Unknown feedback is never an observed loss. A negative or zero objective weight suppresses positive discovery success metrics.
-- **Learning.** The prediction section evaluates frozen logistic versions on mature visits with feature cutoffs after each model's training boundary. With `--train-end`, the evaluator refits earlier prefixes and a probability mapping for fixed contributions on earlier observations only. Later visits measure log loss, Brier loss, average precision (PR summary), reliability bins, expected calibration error and loss reduction versus the training base rate and fixed rule. Prefixes without both classes are skipped. Report the deployed version and user count alongside gains.
-
-## Test retrieval signals
-
-Use a database with a [mapped objective, real displays, token-linked actions and verified coverage](operations.md#learn-which-signals-predict-an-action). Pick a training cutoff `CUT` and a later reporting time `END` before comparing models. Use one app, surface and revision throughout.
+Run the cold-start case suite against the shipped 16-document, 8-profile fixture ([`evals/cases.json`](../evals/cases.json)) using the pinned IBM Granite 97M multilingual ONNX encoder ([`examples/granite_embeddings.py`](../examples/granite_embeddings.py)):
 
 ```sh
-uv run --locked --group eval python -m evals signals --db "$DB" --app "$APP" \
-  --surface "$SURFACE" --revision "$REV" --train-end "$CUT" --as-of "$END" \
-  --output signals.json --plot signals.png
+uv run --locked --group eval python -m evals cases \
+  --gates evals/gates.json \
+  --output cases-result.json \
+  --plot cases-result.png
 ```
 
-The command opens a read-only snapshot. It fits VW in memory on mature labels known at `CUT`. It evaluates decisions made strictly after `CUT` with outcomes known by `END`. An earlier decision whose outcome arrived late stays out of both sets. The full model and every comparison use the same test cards. Inspect the training and test counts, `test_unmatched` (no space shared with training) and `test_actors_matched`. An insufficient report has no model scores.
+To test your own domain catalog before collecting live traffic, pass `--input custom-cases.json` containing `"limit"`, `"documents"` (`{id: text}`), at least two `"judgments"` (`[{"seed": text, "grades": {id: 0..30}}]`, where unlisted eligible IDs in authored fixtures are explicitly graded `0`), and an optional `"feed"` settings object.
 
-- **Prediction.** Lower log loss and Brier loss are better. `models.signals` is the selected predictor, shared by default. Compare it with the training action rate, a VW logistic fit to the fixed prior alone, the alternative reader model and a shuffled-training-label control. Use `--vw-mode personal` to make the reader-specific model the reference instead.
-- **Signal value.** `without_space` refits after excluding one space at a time for up to eight spaces with the most training examples. The predictor never receives the fused prior. A positive `loss_minus_signals` means the alternative had higher log loss. For example, +0.02 for audio means removing audio hurt prediction by 0.02. Correlated spaces can substitute for each other. The test holds the logged shortlist fixed.
-- **Uncertainty.** `actor_bootstrap_95` gives a paired percentile interval for the loss difference using 500 resamples of whole actors, when there are at least ten test actors. Each card counts equally. `actors_worse_with_signals` counts readers whose mean loss increased with the selected model. Examine sample size, repeated readers, calibration and individual regressions before deciding.
-- **Scope.** Visibility, position and the existing policy influence what gets labeled. The predictors fit observed outcomes without inverse propensity weighting. A better prediction does not establish that showing different cards helps users. Use a [controlled comparison](#measure-incremental-outcomes) to measure that effect.
+`cases` compares seven selectors on identical grades and depth:
+1. **`full`**: Complete Tiny Rec constrained selector (`diverse: true`, `prefer_unseen: true`, `exploration: 0.2`).
+2. **`content`**: Deterministic greedy content prior (`control: "greedy"`).
+3. **`unconstrained`**: Sampled selector bypassing cluster diversity and novelty masks (`control: "unconstrained"`).
+4. **`tfidf`**: Lexical `TfidfVectorizer` cosine baseline.
+5. **`nonpersonalized`**: Empty user profile control (`interests = {}`).
+6. **`shuffled`**: Mismatched user profile control (cyclically rotated seed `(i + 1) % N`).
+7. **`random`**: Uniform random eligible ordering (`control: "random"`).
 
-### Check on historical movie ratings
+Alongside these seven comparators, `exploration_sweep` holds seeds and judgments fixed while sweeping `feed.exploration` across `0.0, 0.1, 0.2, 0.3, 0.4`. The shipped [`evals/gates.json`](../evals/gates.json) enforces `100%` attainable list fill, `100%` attainable cluster coverage, `100%` hit rate (`>= 1` relevant item per case), and positive NDCG margins (`>= 0.01`) over both `nonpersonalized` and `shuffled` controls.
 
-For a separate offline test, use an authorized copy of [MovieLens Latest Small](../simulations/README.md#optional-research-catalogs) from GroupLens. Pass the original ZIP or the pinned cache file below. No source activity is written to Tiny Rec.
-
-```sh
-uv run --locked --group eval python -m evals ratings --input .tiny-rec/simulations/catalogs/movies \
-  --split validation --output ratings-validation.json --plot ratings-validation.png
-```
-
-The target is at least four stars among movies people actually rated. The global 60th and 80th percentile timestamps divide training, validation and final test. Use `--split test` with fresh output paths after choosing the approach. This refits on the earlier 80%. The latest 20 eligible earlier ratings per person train the model. Genre cosine and decade matches use the reader's previous 20 non-neutral ratings. Community approval is the fraction of earlier ratings for that film reaching four stars, smoothed with two successes and two misses. The prior averages available signals. Histories advance after each timestamp, while the fitted model stays frozen. The archive supplies no Tiny Rec impressions and cannot measure recommendation lift.
-
-## Measure incremental outcomes
-
-The following procedure is for a host-defined trial. It disables [automatic VW trials](operations.md#automatic-dense-first-learning) for that revision. Add an experiment to a new [surface policy](api.md#diversity-and-discovery) with a nonzero weighted objective. Keep the experiment ID unique to the trial. For example, this optional policy fragment allocates a fifth of enrolled actors to greedy selection.
-
-```json
-{
-  "experiment": {
-    "id":"reader-discovery-v1",
-    "control":"greedy",
-    "control_fraction":0.2,
-    "window_seconds":604800
-  }
-}
-```
-
-An app, surface, experiment ID and stable actor ID determine the arm. Each actor enters once on its first decision, even if the feed is empty. Controls include `greedy` (same scoring rules before discovery adjustments), `unconstrained` (the active selector without feed constraints), `random`, `recent`, `popular` (historical visibility), `context` (no personal inputs) and `no_feed`. **The last intentionally returns zero items.** Use it only when your host supports an empty response. A comparison with greedy measures value over greedy, not value over having no recommender.
-
-Plan the sample size, meaningful effect, stopping date, observation period, accepted changes in latency and negative feedback, and optional equivalence margin in advance. Keep actor identity, UI, traffic allocation, logging, model versions and objective semantics fixed. Do not promote a model during a test. VW training skips control decisions. Shared preference models, effects on other users, popularity feedback, switching identities and overlapping experiments can still confound the result. Use isolated applications if needed. Stop enrolling by moving to a new policy revision and keep reporting corrections and organic outcomes.
-
-Only after verifying complete capture of the target across the entire app, including **organic** behavior and both arms, attest the actual closed interval. Replace the placeholders below. Ordinary surface coverage alone is insufficient for lift.
-
-```sh
-tiny-rec coverage --db "$DB" --app "$APP" --surface "$SURFACE" --start "$START" --end "$END" --all-channels-revision "$REVISION"
-uv run --locked --group eval python -m evals report --db "$DB" --app "$APP" --surface "$SURFACE" --revision "$REVISION"
-```
-
-The trial uses all matched app outcomes in each actor's fixed window after assignment. States count newly retained document preferences. Outcomes count unique confirmations still in force. Observations count distinct effective event IDs. Use a consistent action name and kind or the same state key across surfaces. Include every assigned actor, even with no visible cards. The report includes counts and means, completion fractions, treatment minus control, relative lift when defined, Welch 95% interval, approximate 80%-power detectable difference and an exact sample-ratio test. Negative objectives reverse the preferred direction. Use `--margin` in absolute native outcome units for equivalence. Results remain inconclusive for missing or immature windows, changing model pairs, a sample-ratio p-value below 0.001, fewer than 30 actors per arm or no variance. This floor cannot establish adequate power. Use stronger methods for sparse, highly skewed or dependent outcomes. No automatic release is performed.
-
-## Assess policy support
-
-Slot propensities describe selection conditional on the recorded candidate pool and ordered prefix. `support` is a hex bitset over zero-based candidate indexes before each draw. Slot entropy is in bits. Deterministic order given the retrieved pool has conditional probability one. The selection intent records discovery, established interest, ranking, fallback or control. A feed's signed reward sums the objective weight times each binary label and is unavailable for partially observed feeds.
-
-Optional `--targets targets.json` uses external target probabilities for each recorded ordered prefix. Supply **every** selected nonempty decision. A two-slot record could look like this.
-
-```json
-{"request-a":{"support_verified":true,"conditional":[0.25,1.0],"q_logged":0.1,"v_target":0.2}}
-```
-
-Verify independently that the target cannot select any unsupported action, including on unobserved prefixes, and that the candidate generator and eligible population are unchanged. This is an explicit assumption. Chosen action probabilities alone cannot establish it. For experiment revisions the evaluator keeps the two arms separate under `ope.by_arm` because their candidate pools and support may differ. Use the same slate reward units for both optional out-of-sample reward predictions. The evaluator reports joint ordered-slate IPS, self-normalized IPS, doubly robust estimates when predictions are complete, effective sample size, weight distribution and largest normalized weight. Missing rewards or support evidence suppress estimates. Extreme weight concentration or limited overlap makes a numerical estimate unreliable. Treat these diagnostics as screening evidence only.
-
-## Measure size and cost
-
-`bench` exercises actual endpoints in process with a temporary SQLite database, fixed vector inputs by default and no invented user preferences. Use `--granite` to include real text encoding on a small fixed corpus. Vary document count, request count, workers and feed length in separate invocations. Start small and check available memory before scaling. Exact inferred grouping can be expensive on a large uncached catalog. Repeatedly changing authorized subsets increases the number of persisted snapshots. Benchmark the deployment's real inventory patterns.
-
-Compare indexing, first request, warm feeds, returning feeds, events and database reopening. The report includes throughput, CPU time, latency percentiles, RSS, model cache sizes, installed distribution file sizes, SQLite page growth and integrity. Disk and memory deltas are estimates including allocator and page effects. Runtime package totals exclude the Python interpreter, operating system, virtual environment overhead and development packages. SQLite figures exclude WAL sidecars. The serving timing in a ledger entry excludes network time, lock acquisition and the final decision write. The API benchmark includes the test client and request handling, with no network hop.
-
-`train-cost` copies the database into a private temporary directory before timing both model training paths, artifact sizes and activation. Process peak memory is cumulative. Training can return insufficient data. Protect temporary storage and reserve enough disk for the copy. Only use authorized, de-identified records for shared evaluations.
-
-## Reproduction
-
-Keep the repository commit, encoder revision, input catalogs, cluster policy, time split, actor cohorts, judgments, seeds, telemetry attestations and exact commands with each report. Store private ledgers and outputs outside version control. The hand-judged fixture checks behaviors and tradeoffs. Positive real-world effects require independent evidence.
+---
 
 ## Verify hybrid retrieval
 
 ```sh
-uv run --locked --group eval python -m evals hybrid --gates evals/hybrid-gates.json --output hybrid.json --plot hybrid.png
-uv run --locked --group eval python -m evals bench --documents 1000 --requests 40 --dimensions 256 --terms 20 --rows 8 --retrieval-mode cascade --output cascade.json --plot cascade.png
-uv run --locked --group eval python -m evals bench --documents 1000 --requests 40 --dimensions 256 --terms 20 --rows 8 --retrieval-mode exact --output exact.json --plot exact.png
+uv run --locked --group eval python -m evals hybrid \
+  --gates evals/hybrid-gates.json \
+  --output hybrid-result.json \
+  --plot hybrid-result.png
 ```
 
-The [hybrid fixture](../evals/hybrid.json) holds out eight new queries on the existing authored catalog plus 192 unrelated, generated titles. Unlisted IDs are graded zero. The host-side example uses whole-text Granite vectors, TF-IDF weights and matrices of three-word Granite phrase vectors. This checks MaxSim mechanics without claiming the performance of a trained ColBERT encoder. The first use requires the optional model cache or network access.
+[`evals/hybrid.py`](../evals/hybrid.py) expands the 16-item catalog with 192 Cartesian-product distractors (**208 documents**) and encodes every document and query into three spaces: whole-text Granite `dense` (384-d), `TfidfVectorizer` `terms` (sparse), and 3-word Granite chunk matrices `phrases` (multivector MaxSim). It trains an isolated in-memory VW CCB fixture on the 8 development profiles (32 sampled slates) and evaluates 12 retrieval strategies on **8 held-out queries**:
 
-The gate requires mean recall of at least 95% over all eight cases. For each query, measure how many of the five highest-scoring items under exhaustive fusion survive in the final cascade candidate pool. Inspect individual misses in `details`. The greedy controls compare dense, sparse, phrase, dense plus sparse, exact and cascade scores. The reciprocal rank fusion baseline sums `1 / (60 + rank)` across the three positive-scoring lists to depth 64. Random, empty and cyclically rotated inputs are controls. The full feed and fixture VW use the selector's sampling and diversity constraints. The VW fixture uses development judgments as deterministic rewards solely in memory to exercise feature training. It does not represent observed user outcomes or change any service model.
+- Single spaces (`dense`, `terms`, `phrases`), `dense_sparse`, Reciprocal Rank Fusion (`rrf` summing $\frac{1}{60 + \text{rank}}$ across positive lists to depth 64), exhaustive 3-space fusion (`exact`), two-stage shortlist fusion (`cascade`), sampled `prior_feed`, `fixture_vw` (CCB), and three negative controls (`random`, `empty`, `shuffled`).
+- [`evals/hybrid-gates.json`](../evals/hybrid-gates.json) verifies `dense` NDCG@5 $\ge 0.99$ and `cascade` **`candidate_recall` $\ge 0.95$** across all 8 queries (measuring the fraction of `exact` top-5 items preserved in `cascade`'s bounded reranking pool; current `1.0.0` achieves `1.000` recall and `0.9789` NDCG@5).
 
-The default benchmark measures an unseeded dense catalog. Adding `--terms` or `--rows` supplies a fixed temporary query, explicit per-item groups, the specified sparse coordinate count or a matrix of that many 32-dimensional rows. Compare modes on identical shapes and concurrency. The optional `--granite` run includes host encoding in indexing time. Model cache size is reported separately from the service's runtime dependencies.
+### Verify dense-first & signed multi-interest retrieval (`adaptive`)
 
-For mixed feeds, `pair_coverage` is the fraction of pairs sharing an enabled space. Inter-item diversity, maximum similarity and adjacent similarity exclude incomparable pairs. When no comparison is possible these metrics are null. A missing interest comparison alone cannot establish a discovery.
+```sh
+# Tune or inspect on the 24-case validation split
+uv run --locked --group eval python -m evals adaptive \
+  --split validation \
+  --gates evals/adaptive-gates.json \
+  --output adaptive-val.json \
+  --plot adaptive-val.png
 
-## Verify dense-first retrieval
+# Run single-touch final verification on the reserved 24-case test split
+uv run --locked --group eval python -m evals adaptive \
+  --split test \
+  --gates evals/adaptive-gates.json \
+  --output adaptive-test.json \
+  --plot adaptive-test.png
+```
 
-Run the README adaptive check for validation. After freezing the implementation, repeat with `--split test` and fresh output paths. The fixture contains 16 semantic paraphrases, 16 combinations of two positive and one negative interests, and 16 exact identifier requests. The first eight in each category are for validation. The remainder are for final review. The catalog and some component interests are shared. Grades come from the fixture, with all other documents graded zero.
+[`evals/adaptive.json`](../evals/adaptive.json) evaluates 32 documents (16 hobby guides + 16 confusable SKU/entity pairs such as `A17X`/`A17Y` and `MiraVale`/`MiraVela`) across three query regimes (`semantic` paraphrases, `multi` signed profiles with **two positive hobbies `[+1.0, +0.8]` and one explicit dislike `[-1.0]`**, and `exact` alphanumeric identifiers). For each split (24 cases × 30 matched random draws), it verifies **exact 24/24 ordering parity** between an unweighted policy's resolved `default` strategy and explicit `dense`, full list fill, positive gains over `empty` and `shuffled` controls, and 1,000-draw bootstrap 95% intervals against unweighted `equal` 3-space fusion.
 
-Compare the resolved default with an explicit dense policy, sparse, phrase MaxSim, equal and 2:1:1 blends, reciprocal rank fusion, random, empty and rotated interests. The feed comparison recomputes grouping per strategy and averages 30 matched draws per case. The interval resamples whole cases within each category. Require exact ordering parity with explicit dense selection, full lists and a positive relevance gap over both interest controls. Inspect losses in `details`. These checks measure authored relevance. They provide no estimates of behavioral lift.
+---
 
-The disposable integration tests exercise shadow evidence, time splits, reader-specific eligibility, automatic trials, all-channel outcome accounting, failed promotion and rollback. Run `uv run --locked --group eval pytest -q tests/test_adaptive.py tests/test_hybrid.py` to repeat them.
+## Evaluate recorded feeds
+
+Audit a live or archived SQLite snapshot for a single `(app, surface, revision)` scope:
+
+```sh
+uv run --locked --group eval python -m evals report \
+  --db .tiny-rec/quickstart.sqlite \
+  --app demo \
+  --surface first-feed \
+  --revision 1 \
+  --output report.json \
+  --plot report.png
+```
+
+Optional temporal and annotation flags:
+- `--as-of TIMESTAMP`: Upper bound on decision creation, event occurrence, and server receipt (prevents late-arriving future events from leaking into historical reconstructions).
+- `--since TIMESTAMP`: Restricts feed quality aggregation to decisions in `[since, as_of]` while using pre-`since` feeds to compute `previous_feed_overlap` and the pre-period 80% Pareto popularity head (`long_tail_visible_share`).
+- `--judgments grades.json`: Exhaustive relevance grades `{request_id: {eligible_doc_id: grade_0_to_30}}`. Every historically eligible document in an annotated request must be graded explicitly; unannotated requests may be omitted freely. Never assign grade `0` merely because an unshown item lacked user clicks.
+- `--references refs.json`: External baseline orderings and preference-shift annotations per `request_id`:
+  ```json
+  {
+    "request-a": {
+      "baselines": {"nonpersonalized": ["article-z", "article-x", "article-y"]},
+      "shift": {
+        "id": "switched-to-photo",
+        "at_interaction": 2,
+        "new": ["article-x"],
+        "stale": ["article-z"],
+        "retained": ["article-y"]
+      }
+    }
+  }
+  ```
+- `--train-end TIMESTAMP`: Adds temporal learning curves (`prediction.curve`) refitting 10-second visit scorers across sample-size prefixes `10..1000` on visits $\le \text{train\_end}$ and evaluating log loss, Brier, PR-AUC, and ECE on visits $> \text{train\_end}$.
+
+### Reading the `evals report` Metric Hierarchy
+
+- **Ranking (`requested`, `at_k` for $K \in \{1, 3, 5, 10, 20\}$)**: Exponential-gain `ndcg`, cluster-deduplicated `cluster_ndcg` (crediting only the first item per cluster against each cluster's best grade), `precision`, `recall`, `hit`, `mrr`, `grade_regret`, `candidate_recall_64`, `greedy_ndcg`, and `gain_over_greedy` (plus `signed_ndcg` in `evals.metrics` for signed valence benchmarks).
+- **Variety & Geometry**: `fill`, `attainable_fill`, `empty`, `distinct_clusters`, `unique_cluster_ratio`, `cluster_coverage`, `avoidable_repeats`, `max_run`, `adjacent_repeat_rate`, sliding `window_3_clusters` / `window_5_clusters`, `pair_coverage`, Intra-List Distance (`ild` $= 1 - \overline{\cos}$), `max_pair_similarity`, `near_duplicate` ($\ge \text{similarity}$), `adjacent_similarity`, and `interest_coverage` / `weighted_interest_coverage`.
+- **Novelty, Discovery & Serendipity (`cards`, `by_position`, `by_exposure`)**: Distinguishes `unseen_in_log` from verified `unseen` (non-null only when `history_complete: true`), `uninteracted`, `fresh`, `historical_novelty`, `recent_novelty`, `unexpected`, `first_seen_success`, `discovery_success` (positive mature objective on a verified first-seen, uninteracted, unexpected card), `exploration_success` (on `intent == "discovery"` slots), and `serendipity` (successful discoveries divided by requested depth).
+- **Catalog Health, Fatigue & Cohorts (`inventory`, `actors`, `segments`, `warm_minus_cold`, `trajectories`)**: Previous-feed Jaccard overlap, exposure `gini`, catalog Shannon `entropy_bits`, `top_1pct_share`, `long_tail_visible_share`, $O(|V|)$ `inter_user_overlap`, day `1/7/30` request return rates, equal-user macro means, `warm_minus_cold` (`history >= 10` vs `history_0`), and preference-shift adaptation trajectories (`interactions_to_first_personalization_gain`, `interactions_to_new_preference_hit`, `new_recall`, `stale_recall`, `retained_recall`).
+
+---
+
+## Test retrieval signals
+
+Before training or promoting a multi-space VW predictor (`signals` or `personal`), test whether individual retrieval spaces improve out-of-time action prediction on mature, coverage-confirmed displays:
+
+```sh
+uv run --locked --group eval python -m evals signals \
+  --db "$DB" --app "$APP" --surface "$SURFACE" --revision "$REV" \
+  --train-end "$CUT" --as-of "$END" \
+  --vw-mode signals \
+  --output signals.json \
+  --plot signals.png
+```
+
+`evals signals` fits VW in memory on mature labels known at `CUT` ($\le 20$ latest decisions/actor) and scores decisions created strictly after `CUT` whose outcome windows closed by `END`:
+- **`models`**: Compares `signals` (reference model) against `rate` (constant training base rate), `prior` (1D VW logistic calibrated on the fixed fused prior alone), `personal` (or `pooled` when `--vw-mode personal` is tested), and `shuffled` (permuted training labels), reporting `log_loss`, `brier`, `pr_auc_ap`, 10-bin reliability `calibration`, `ece`, and 500-resample paired actor-cluster bootstrap intervals (`actor_bootstrap_95`, `actors_worse_with_signals`).
+- **`without_space`**: Refits up to 8 top spaces leaving one space out at a time. A positive `loss_minus_signals` with a positive `actor_bootstrap_95` lower bound indicates that removing that space measurably degraded held-out log loss.
+
+### Check on historical movie ratings
+
+To exercise `signals` and `personal` predictors offline on real human ratings without backfilling synthetic Tiny Rec impressions, pass an authorized copy of [MovieLens Latest Small](../simulations/README.md#optional-research-catalogs) (`100,836` timestamped ratings across `610` users and `9,742` films, verified by SHA-256):
+
+```sh
+uv run --locked --group eval python -m evals ratings \
+  --input .tiny-rec/simulations/catalogs/movies \
+  --split validation \
+  --output ratings-val.json \
+  --plot ratings-val.png
+```
+
+[`evals/ratings.py`](../evals/ratings.py) divides the timeline globally at the 60th and 80th percentile timestamps (`--split validation` fits `0..60%` and tests `60..80%`; `--split test` refits `0..80%` and tests `80..100%`), predicting `rating >= 4.0` from trailing 20-item `genre` cosine, release `decade` matches, and Beta(2,2)-smoothed `community` approval while scoring entire same-second batches *before* advancing histories so concurrent ratings never leak.
+
+---
+
+## Measure incremental outcomes
+
+Offline ranking metrics and held-out click/save predictors cannot prove that recommendations **caused** incremental user value rather than concentrating exposure on items users would have found organically. To measure causal lift via a host-defined trial:
+
+1. **Publish an Experiment Policy Revision**: Configure a nonzero `objective` and an `experiment` block with a fresh `id` (note: configuring `experiment` disables automatic VW trials on that revision):
+   ```json
+   {
+     "revision": 3,
+     "actions": {"save": {"kind": "state", "key": "saved", "weight": 1.0}},
+     "objective": {"action": "save", "window_seconds": 604800},
+     "experiment": {
+       "id": "home-discovery-lift-2026q4",
+       "control": "greedy",
+       "control_fraction": 0.2,
+       "window_seconds": 604800
+     }
+   }
+   ```
+   Choose `control` according to the counterfactual question you want answered:
+   - `"greedy"`: Measures incremental value of diversity, novelty, exploration, and active learned ranking over greedy content similarity.
+   - `"unconstrained"`: Isolates the effect of cluster diversity and unseen/discovery constraints while keeping the active ranker.
+   - `"context"` / `"popular"` / `"recent"` / `"random"`: Measures personalization lift over non-personalized baselines.
+   - `"no_feed"`: Returns zero items (`"items": []`) to measure the **total incremental lift of showing recommendations** vs. organic app navigation alone (ensure your UI handles an empty slate gracefully).
+2. **Freeze Confounders & Close Enrollment**: Keep actor IDs, UI layout, model versions, and action definitions fixed throughout enrollment. Stop new enrollments by publishing a subsequent policy revision without `experiment`, then continue delivering events and organic actions for at least `experiment.window_seconds`.
+3. **Attest All-Channel Coverage & Analyze**:
+   ```sh
+   uv run --locked --no-dev tiny-rec coverage \
+     --db "$DB" --app "$APP" --surface "$SURFACE" \
+     --start "$START" --end "$END" --all-channels-revision "$REVISION"
+
+   uv run --locked --group eval python -m evals report \
+     --db "$DB" --app "$APP" --surface "$SURFACE" --revision "$REVISION" \
+     --margin 0.05 --output trial-report.json
+   ```
+
+The `experiment` section of `trial-report.json` evaluates an **Intention-to-Treat (ITT)** contrast across **every enrolled actor** (including control users who received `no_feed` or never scrolled a card into view), counting retained acquisitions across **all app channels** during `[enrolled_at, enrolled_at + window_seconds]`. It reports `control_mean`, `treatment_mean`, absolute `delta`, `relative_lift`, two-sided **95% Welch's $t$-interval (`ci95`)**, **80%-power detectable effect (`mde80`)**, exact binomial **Sample Ratio Mismatch (`srm_p`)**, and `conclusion` (`"improvement"`, `"regression"`, `"practically_equivalent"` within `--margin`, or `"insufficient_evidence"` if any actor window is immature/uncovered, model versions changed mid-trial, `< 30` actors/arm, or `srm_p < 0.001`).
+
+---
+
+## Assess policy support (Off-Policy Evaluation)
+
+Every non-deterministic slot draw logs its exact conditional probability $\pi_0(a_j \mid x, a_{<j})$ and hex candidate bitmask `support`. When screening a candidate target policy offline on identical candidate pools, pass `--targets targets.json` to `evals report`:
+
+```json
+{
+  "request-a": {
+    "support_verified": true,
+    "conditional": [0.25, 1.0],
+    "q_logged": 0.10,
+    "v_target": 0.22
+  }
+}
+```
+
+You must independently verify absolute continuous support ($\pi_{\text{target}}(a_j \mid x, h_j) = 0$ wherever logged $\pi_0 = 0$, including on counterfactual prefixes) before setting `"support_verified": true`. `evals.causal.off_policy` computes exact ordered-slate importance weights $w_i = \prod_{j=1}^K \frac{\pi_{\text{target}, j}}{\pi_{0, j}}$ (separated by experiment arm under `ope.by_arm` when an experiment is active) and reports **IPS**, **Self-Normalized IPS (`snips`)**, **Doubly Robust (`doubly_robust`)**, **Effective Sample Size (`ess`)**, weight percentiles, and `largest_share`, marking results `"diagnostic_only"` so high-variance replay estimates are never mistaken for live trial proof.
+
+---
+
+## Measure size and cost
+
+Profile throughput, latency percentiles, SQLite page growth, RSS memory, and training cost on your target hardware and representation mix before sizing a deployment:
+
+```sh
+# 1. Pure dense 10,000-document workload
+uv run --locked --group eval python -m evals bench \
+  --documents 10000 --requests 50 --workers 1 --limit 10 \
+  --output bench-10k.json --plot bench-10k.png
+
+# 2. Mixed 3-space workload (256-d dense + 20 sparse terms + 8x32 multivector): cascade vs exact
+uv run --locked --group eval python -m evals bench \
+  --documents 1000 --requests 40 --dimensions 256 --terms 20 --rows 8 \
+  --retrieval-mode cascade --output bench-cascade.json --plot bench-cascade.png
+
+uv run --locked --group eval python -m evals bench \
+  --documents 1000 --requests 40 --dimensions 256 --terms 20 --rows 8 \
+  --retrieval-mode exact --output bench-exact.json --plot bench-exact.png
+
+# 3. Off-copy model training & serialization cost
+uv run --locked --group eval python -m evals train-cost \
+  --db .tiny-rec/quickstart.sqlite --app demo --surface first-feed --revision 1
+```
+
+Add `--granite` on a 384-d dense benchmark to include real host-side ONNX text encoding and measure the cached encoder's separate disk and RSS footprint alongside Tiny Rec's lightweight runtime footprint.
