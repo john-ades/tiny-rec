@@ -9,7 +9,6 @@ import tempfile
 import threading
 import weakref
 from collections import Counter, OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from itertools import chain, islice
 from pathlib import Path
@@ -209,34 +208,71 @@ def _center_groups(index, rows):
             yield index, out, pos[out]
 
 
-def _affinities(documents, indices, queries, count):
+def _affinities(documents, indices, queries, count, *, threshold=None):
     """Weighted center cosine for a bounded tile. NaN denotes no shared space."""
     rows = documents._rows[indices]
-    total = np.zeros((len(rows), count))
-    mass = np.zeros_like(total)
+    if not len(rows):
+        return np.empty((0, count))
+    total = None
+    mass = None
     for index, cols, queries_by_space, weight in queries:
+        single = len(queries) == 1 and len(cols) == count and weight == 1
         for physical, out, pos in _center_groups(index, rows):
-            centers = physical.centers[pos]
+            m, width = len(pos), physical.centers.shape[1]
             if physical.center_inv_norms is not None:
-                centers = centers.astype(np.float32)
+                need = m * width
+                cbuf = getattr(_tls, "center_buf", None)
+                if cbuf is None or len(cbuf) < need:
+                    cbuf = _tls.center_buf = np.empty(
+                        max(need, (3 << 20) // 4), np.float32
+                    )
+                centers = cbuf[:need].reshape(m, width)
+                np.copyto(centers, physical.centers[pos])
                 centers *= physical.center_inv_norms[pos, None]
+            else:
+                centers = physical.centers[pos]
+            if (
+                threshold is not None
+                and single
+                and len(out) == len(rows)
+                and m >= 64
+                and width <= 65536
+                and np.all(np.linalg.norm(queries_by_space, axis=1) <= 2)
+            ):
+                sims = centers @ queries_by_space.T
+                # Bound the difference between 2D SGEMM and scalar 1D dot.
+                # Re-evaluate any entry near the cutoff or fallback maximum
+                # with the exact scalar vector @ vector kernel.
+                error = 8 * width * np.finfo(np.float32).eps
+                near = np.abs(sims - threshold) <= 2 * error
+                col_max = sims.max(axis=0)
+                below = col_max < threshold + 2 * error
+                if below.any():
+                    near[:, below] |= sims[:, below] >= col_max[below] - 2 * error
+                if near.any():
+                    rs, cs = np.nonzero(near)
+                    for r, c in zip(rs.tolist(), cs.tolist(), strict=True):
+                        sims[r, c] = centers[r] @ queries_by_space[c]
+                return np.clip(sims.astype(np.float64), -1, 1)
             # Pairwise dot kernels preserve the scalar vector @ vector rounding
             # at the match threshold and for ties in the fallback maximum.
             sims = (centers[:, None, None, :] @ queries_by_space[None, :, :, None])[
                 :, :, 0, 0
             ]
-            if (
-                len(queries) == 1
-                and len(cols) == count
-                and len(out) == len(rows)
-                and weight == 1
-            ):
+            if single and len(out) == len(rows):
                 # Compare in double precision like float(v @ w) even if the
                 # caller supplies a cutoff between two adjacent float32s.
                 return np.clip(sims.astype(np.float64), -1, 1)
+            if total is None:
+                total = np.zeros((len(rows), count))
+                mass = np.zeros_like(total)
+            assert mass is not None
             keys = np.ix_(out, cols)
             total[keys] += weight * sims.astype(np.float64, copy=False)
             mass[keys] += weight
+    if total is None:
+        return np.full((len(rows), count), np.nan)
+    assert mass is not None
     total[mass == 0] = np.nan
     np.divide(total, mass, out=total, where=mass > 0)
     return np.clip(total, -1, 1, out=total)
@@ -270,7 +306,18 @@ def _possible_reps(documents, order, query, threshold):
     return order[keep[order]]
 
 
-def _ivf_contenders(order, groups, targets, queries, threshold, screen):
+def _ivf_contenders(
+    order,
+    groups,
+    targets,
+    queries,
+    threshold,
+    screen,
+    *,
+    scores=None,
+    known=None,
+    order_labels=None,
+):
     """Keep every possible group or cosine hit for unresolved interests.
 
     In a single-part space the retrieval vectors are the centers. Their
@@ -294,12 +341,45 @@ def _ivf_contenders(order, groups, targets, queries, threshold, screen):
     if any(v.tobytes() not in columns for v in centers):
         return order
 
-    labels = groups.codes_for(order)
+    # Allow both float32 reduction orders and the post-dot inverse norm.
+    error = 8 * centers.shape[1] * np.finfo(np.float32).eps
+    if (
+        scores is not None
+        and known is not None
+        and signal.probe_units is not None
+    ):
+        slots, units = signal.probe_units
+        possible = np.zeros(len(signal.skipped), dtype=bool)
+        slot_labels = groups.codes_for(slots)
+        for center, target in zip(centers, targets, strict=True):
+            values = units[:, columns[center.tobytes()]]
+            has_label = False
+            if target >= 0:
+                hit_docs = slots[slot_labels == target]
+                if len(hit_docs):
+                    has_label = True
+                    hit_known = known[hit_docs]
+                    unseen = hit_docs[~hit_known]
+                    if len(unseen):
+                        u_scores = scores[unseen]
+                        possible[unseen[u_scores == u_scores.max()]] = True
+                    seen = hit_docs[hit_known]
+                    if len(seen):
+                        s_scores = scores[seen]
+                        possible[seen[s_scores == s_scores.max()]] = True
+            if has_label:
+                cutoff = threshold - 2 * error
+                possible[slots[(values >= cutoff) & (slot_labels != target)]] = True
+            else:
+                cutoff = min(threshold, float(values.max())) - 2 * error
+                possible[slots[values >= cutoff]] = True
+        return order[possible[order]]
+
+    labels = groups.codes_for(order) if order_labels is None else order_labels
+
     wanted = np.zeros(groups.code_count, dtype=bool)
     wanted[targets[targets >= 0]] = True
     hits = wanted[labels]
-    # Allow both float32 reduction orders and the post-dot inverse norm.
-    error = 8 * centers.shape[1] * np.finfo(np.float32).eps
     possible = np.zeros(len(signal.skipped), dtype=bool)
     if signal.probe_units is not None:
         slots, units = signal.probe_units
@@ -336,7 +416,9 @@ def _dense_reservations(
             labels = np.array(
                 [groups[documents[i]["id"]] for i in indices], dtype=object
             )
-        sims = _affinities(documents, indices, queries, len(targets))
+        sims = _affinities(
+            documents, indices, queries, len(targets), threshold=threshold
+        )
         return sims, (sims >= threshold) | (labels[:, None] == targets)
 
     def novel(indices, sims, hits):
@@ -356,12 +438,14 @@ def _dense_reservations(
             reps[col] = window[hits[:, col].argmax()]
     found = window[novel(window, sims, hits)][:discovery]
     missing = [j for j in range(count) if j not in reps] if count > 1 else []
+    order_labels = None
     if screen is not None and aligned and len(found) < discovery:
         # Discovery excludes known items and every matching label. Check the
         # best remaining rows first, preserving score and permutation order.
+        order_labels = groups.codes_for(order)
         familiar = np.zeros(groups.code_count, dtype=bool)
         familiar[targets[targets >= 0]] = True
-        other = order[~(familiar[groups.codes_for(order)] | known[order])]
+        other = order[~(familiar[order_labels] | known[order])]
         probe = _top_k_stable(other, scores[other], max(discovery, 64))
         if len(probe):
             sims, hits = evaluate(probe)
@@ -378,7 +462,17 @@ def _dense_reservations(
             )
             targets = targets[missing]
         if novel_mask is None and aligned:
-            order = _ivf_contenders(order, groups, targets, queries, threshold, screen)
+            order = _ivf_contenders(
+                order,
+                groups,
+                targets,
+                queries,
+                threshold,
+                screen,
+                scores=scores,
+                known=known,
+                order_labels=order_labels,
+            )
         if (
             novel_mask is None
             and aligned
@@ -500,132 +594,170 @@ def _pool(
     options, control = selection.options, selection.control
     if not documents or control == "no_feed":
         return [], []
-    adjust = np.zeros(len(documents))
-    if matches and hasattr(documents, "tag_positions"):
-        for key, rule in matches.items():
-            label = context.get(key)
-            if isinstance(label, str):
-                adjust[documents.tag_positions(rule["document_field"], label)] += rule[
-                    "boost"
-                ]
-    elif matches:
-        adjust += [_context_score(d["metadata"], context, matches) for d in documents]
-    budget = min(len(documents), max(MAX_CANDIDATES, limit))
-    if not control and options.prefer_unseen and selection.seen:
-        if hasattr(documents, "positions"):
-            recent = (
-                doc
-                for doc, (_, last) in selection.seen.items()
-                if selection.now - last <= options.recent_seconds
-            )
-            adjust[documents.positions(recent)] -= 0.35
-        else:
-            for i, d in enumerate(documents):
-                seen = selection.seen.get(d["id"])
-                if seen and selection.now - seen[1] <= options.recent_seconds:
-                    adjust[i] -= 0.35
-
-    def shortlist(order, scores):
-        return _shortlist(documents, order, scores, selection, limit, budget)
-
-    predictions = {}
-    if control in ("popular", "recent", "random"):
-        order = rng.permutation(len(documents))
-        if control != "random":
-            field = "popularity" if control == "popular" else "published"
-            order = sorted(order, key=lambda i: -(documents[i].get(field) or 0))
-        indices = order[:budget]
-        scores, signals = adjust, {}
+    doc_len = len(documents)
+    dirty: list[np.ndarray] | None = []
+    if (
+        doc_len <= 2_097_152
+        and (not matches or hasattr(documents, "tag_positions"))
+        and (
+            control
+            or not options.prefer_unseen
+            or not selection.seen
+            or hasattr(documents, "positions")
+        )
+    ):
+        abuf = getattr(_tls, "adjust_buf", None)
+        if abuf is None or len(abuf) < doc_len:
+            abuf = _tls.adjust_buf = np.zeros(doc_len, dtype=np.float64)
+        adjust = abuf[:doc_len]
     else:
-        # An adaptive model can independently introduce candidates from
-        # extra spaces. Compute dense priors for that whole comparison set.
-        retrieval_options = options
-        if adaptive_refs and adaptive_refs.keys() - interests.keys():
-            from dataclasses import replace
+        adjust = np.zeros(doc_len)
+        dirty = None
 
-            retrieval_options = replace(options, retrieval_mode="exact")
+    try:
+        if matches and hasattr(documents, "tag_positions"):
+            for key, rule in matches.items():
+                label = context.get(key)
+                if isinstance(label, str):
+                    pos = documents.tag_positions(rule["document_field"], label)
+                    if len(pos):
+                        adjust[pos] += rule["boost"]
+                        if dirty is not None:
+                            dirty.append(pos)
+        elif matches:
+            adjust += [_context_score(d["metadata"], context, matches) for d in documents]
+        budget = min(doc_len, max(MAX_CANDIDATES, limit))
+        if not control and options.prefer_unseen and selection.seen:
+            if hasattr(documents, "positions"):
+                recent = [
+                    doc
+                    for doc, (_, last) in selection.seen.items()
+                    if selection.now - last <= options.recent_seconds
+                ]
+                if recent:
+                    pos = documents.positions(recent)
+                    if len(pos):
+                        adjust[pos] -= 0.35
+                        if dirty is not None:
+                            dirty.append(pos)
+            else:
+                for i, d in enumerate(documents):
+                    seen = selection.seen.get(d["id"])
+                    if seen and selection.now - seen[1] <= options.recent_seconds:
+                        adjust[i] -= 0.35
 
-        def retrieve(order):
-            return retrieval.rank_scores(
-                documents,
-                interests,
-                indexes,
-                retrieval_options,
-                budget,
-                order,
-                adjust,
-                shortlist,
-            )
+        def shortlist(order, scores):
+            return _shortlist(documents, order, scores, selection, limit, budget)
 
-        if (
-            retrieval_options.retrieval_mode == "cascade"
-            and len(documents) >= 100_000
-            and indexes
-            and any(getattr(indexes.get(s), "ivf", None) is not None for s in interests)
-        ):
-            # The permutation is only needed for shortlisting. Generate the
-            # same RNG stream while the worker reads and scores dense lists.
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                pending = executor.submit(rng.permutation, len(documents))
+        predictions = {}
+        if control in ("popular", "recent", "random"):
+            order = rng.permutation(doc_len)
+            if control != "random":
+                field = "popularity" if control == "popular" else "published"
+                order = sorted(order, key=lambda i: -(documents[i].get(field) or 0))
+            indices = order[:budget]
+            scores, signals = adjust, {}
+        else:
+            # An adaptive model can independently introduce candidates from
+            # extra spaces. Compute dense priors for that whole comparison set.
+            retrieval_options = options
+            if adaptive_refs and adaptive_refs.keys() - interests.keys():
+                from dataclasses import replace
+
+                retrieval_options = replace(options, retrieval_mode="exact")
+
+            def retrieve(order):
+                return retrieval.rank_scores(
+                    documents,
+                    interests,
+                    indexes,
+                    retrieval_options,
+                    budget,
+                    order,
+                    adjust,
+                    shortlist,
+                )
+
+            if (
+                retrieval_options.retrieval_mode == "cascade"
+                and doc_len >= 100_000
+                and indexes
+                and any(
+                    getattr(indexes.get(s), "ivf", None) is not None for s in interests
+                )
+            ):
+                # The permutation is only needed for shortlisting. Generate the
+                # same RNG stream while the worker reads and scores dense lists.
+                pending = retrieval.run_background(rng.permutation, doc_len)
                 scores, candidates, signals = retrieve(pending)
                 order = pending.result()
-        else:
-            order = rng.permutation(len(documents))
-            scores, candidates, signals = retrieve(order)
-        screen = None
-        if len(signals) == 1:
-            space, signal = next(iter(signals.items()))
-            if signal.skipped is not None:
-                screen = signal, interests[space]
-        indices = _shortlist(
-            documents, candidates, scores, selection, limit, budget, screen=screen
-        )
-        stats["rerank_pool"] = len(candidates)
-        if scorer is not None:
-            original = set(indices)
-            merged = retrieval.expand(
-                documents,
-                adaptive_refs,
-                indexes,
-                options,
-                budget,
-                order,
-                adjust,
-                shortlist,
-                indices,
-                signals,
+            else:
+                order = rng.permutation(doc_len)
+                scores, candidates, signals = retrieve(order)
+            screen = None
+            if len(signals) == 1:
+                space, signal = next(iter(signals.items()))
+                if signal.skipped is not None:
+                    screen = signal, interests[space]
+            indices = _shortlist(
+                documents, candidates, scores, selection, limit, budget, screen=screen
             )
-            inputs = retrieval.evidence(merged, signals)
-            cards = [{"signals": inputs[i]} for i in merged]
-            utility = np.zeros(len(documents))
-            utility[merged] = scorer(cards)
-            predictions = {
-                i: card["objective_probability"]
-                for i, card in zip(merged, cards, strict=True)
-                if "objective_probability" in card
+            stats["rerank_pool"] = len(candidates)
+            if scorer is not None:
+                original = set(indices)
+                merged = retrieval.expand(
+                    documents,
+                    adaptive_refs,
+                    indexes,
+                    options,
+                    budget,
+                    order,
+                    adjust,
+                    shortlist,
+                    indices,
+                    signals,
+                )
+                inputs = retrieval.evidence(merged, signals)
+                cards = [{"signals": inputs[i]} for i in merged]
+                utility = np.zeros(doc_len)
+                utility[merged] = scorer(cards)
+                predictions = {
+                    i: card["objective_probability"]
+                    for i, card in zip(merged, cards, strict=True)
+                    if "objective_probability" in card
+                }
+                if predictions:
+                    # Preserve dense priors (including adjustments) as tie breakers.
+                    ordered = merged[np.argsort(-scores[merged], kind="stable")]
+                    indices = shortlist(ordered, utility)
+                stats["merged_pool"] = len(merged)
+                stats["retrieved_by_model"] = len(set(indices) - original)
+            stats["scored"] = {name: len(sig.indices) for name, sig in signals.items()}
+            stats["reference_count"] = max(
+                (len(v) for v in interests.values()), default=0
+            )
+        evidence = retrieval.evidence(indices, signals)
+        docs = [documents[i] for i in indices]
+        pool = [
+            {
+                "source": control or "prior",
+                "document_id": d["id"],
+                "document_revision": d["revision"],
+                "prior": float(scores[i]),
+                "signals": evidence[i],
+                **(
+                    {"objective_probability": predictions[i]}
+                    if i in predictions
+                    else {}
+                ),
+                "features": _metadata_features(d["metadata"]),
             }
-            if predictions:
-                # Preserve dense priors (including adjustments) as tie breakers.
-                ordered = merged[np.argsort(-scores[merged], kind="stable")]
-                indices = shortlist(ordered, utility)
-            stats["merged_pool"] = len(merged)
-            stats["retrieved_by_model"] = len(set(indices) - original)
-        stats["scored"] = {name: len(sig.indices) for name, sig in signals.items()}
-        stats["reference_count"] = max((len(v) for v in interests.values()), default=0)
-    evidence = retrieval.evidence(indices, signals)
-    docs = [documents[i] for i in indices]
-    pool = [
-        {
-            "source": control or "prior",
-            "document_id": d["id"],
-            "document_revision": d["revision"],
-            "prior": float(scores[i]),
-            "signals": evidence[i],
-            **({"objective_probability": predictions[i]} if i in predictions else {}),
-            "features": _metadata_features(d["metadata"]),
-        }
-        for i, d in zip(indices, docs, strict=True)
-    ]
+            for i, d in zip(indices, docs, strict=True)
+        ]
+    finally:
+        if dirty:
+            for pos in dirty:
+                adjust[pos] = 0.0
     # Reuse the scalar-equivalent pairwise kernel for dense IVF evidence.
     affinities = None
     count = len(selection.interests)

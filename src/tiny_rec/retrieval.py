@@ -1,5 +1,7 @@
 """Independent space retrieval. All candidate indices refer to eligible rows only."""
 
+import os
+import threading
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, fields
@@ -11,6 +13,86 @@ from . import vectors
 
 TILE = 8192
 DEFAULT_IVF_MIN_DOCS = 150_000
+_TLS = threading.local()
+_POOL_LOCK = threading.Lock()
+_SCORE_POOL: ThreadPoolExecutor | None = None
+_MAX_HELPERS = max(0, min(6, os.cpu_count() or 1) - 1)
+_FREE_HELPERS = _MAX_HELPERS
+
+
+def run_background(fn: Callable[..., object], *args: object) -> Future:
+    """Run one background task while accounting for its CPU core in _FREE_HELPERS."""
+    global _SCORE_POOL, _FREE_HELPERS
+    if _MAX_HELPERS <= 0:
+        fut: Future = Future()
+        fut.set_result(fn(*args))
+        return fut
+    with _POOL_LOCK:
+        claimed = 1 if _FREE_HELPERS > 0 else 0
+        _FREE_HELPERS -= claimed
+        if _SCORE_POOL is None:
+            _SCORE_POOL = ThreadPoolExecutor(
+                max_workers=_MAX_HELPERS + 1, thread_name_prefix="tiny-rec-score"
+            )
+        pool = _SCORE_POOL
+
+    def task():
+        global _FREE_HELPERS
+        try:
+            return fn(*args)
+        finally:
+            if claimed:
+                with _POOL_LOCK:
+                    _FREE_HELPERS += claimed
+
+    return pool.submit(task)
+def _dense_capacity(width: int, count: int) -> int:
+    # Keep the gather buffer small. Single-query BLAS needs a larger tile
+    # to preserve the reduction order for wide vectors.
+    buffer_bytes = (12 if count == 1 else 3) << 20
+    return min(TILE, max(1, buffer_bytes // (4 * width)))
+
+
+def _run_parallel(
+    n: int, align: int, want_workers: int, fn: Callable[[int, int], None]
+) -> None:
+    global _SCORE_POOL, _FREE_HELPERS
+    num_blocks = (n + align - 1) // align
+    want_helpers = min(max(0, min(want_workers, num_blocks) - 1), _MAX_HELPERS)
+    if want_helpers <= 0:
+        fn(0, n)
+        return
+    with _POOL_LOCK:
+        claimed = min(want_helpers, _FREE_HELPERS)
+        if claimed <= 0:
+            fn(0, n)
+            return
+        _FREE_HELPERS -= claimed
+        if _SCORE_POOL is None:
+            _SCORE_POOL = ThreadPoolExecutor(
+                max_workers=_MAX_HELPERS, thread_name_prefix="tiny-rec-score"
+            )
+        pool = _SCORE_POOL
+    try:
+        workers = 1 + claimed
+        base_blocks, extra = divmod(num_blocks, workers)
+        ranges = []
+        cursor = 0
+        for w in range(workers):
+            stop = min(n, cursor + (base_blocks + (1 if w < extra else 0)) * align)
+            if stop > cursor:
+                ranges.append((cursor, stop))
+                cursor = stop
+        jobs = [pool.submit(fn, first, last) for first, last in ranges[:-1]]
+        try:
+            if ranges:
+                fn(*ranges[-1])
+        finally:
+            for job in jobs:
+                job.result()
+    finally:
+        with _POOL_LOCK:
+            _FREE_HELPERS += claimed
 
 
 @dataclass
@@ -23,10 +105,11 @@ class Signal:
     negative: np.ndarray
     skipped: np.ndarray | None = None
     probe_units: tuple[np.ndarray, np.ndarray] | None = None
+    _zero_neg: bool = False
 
     @property
     def score(self):
-        return self.positive + self.negative
+        return self.positive.copy() if self._zero_neg else self.positive + self.negative
 
 
 class _SpaceIndex:
@@ -945,12 +1028,10 @@ def _dense_scores(groups, queries, *, centers=False, out=None):
     queries = queries.astype(np.float32, copy=False)
     n = sum(len(pos) for _, _, pos in groups)
     width, count = queries.shape
-    # Keep the gather buffer small. Single-query BLAS needs a larger tile
-    # to preserve the reduction order for wide vectors.
-    buffer_bytes = (12 if count == 1 else 3 if out is not None else 6) << 20
-    capacity = min(TILE, max(1, buffer_bytes // (4 * width)))
+    capacity = _dense_capacity(width, count)
     result = np.empty((n, count), np.float32) if out is None else out
-    buffer = partial = None
+    flat_buf = getattr(_TLS, "dense_buf", None)
+    partial = None
     written = 0
     for rows, owners in _dense_tiles(groups, matrices, TILE, centers=centers):
         if owners is None:
@@ -959,14 +1040,25 @@ def _dense_scores(groups, queries, *, centers=False, out=None):
             if partial is None:
                 partial = np.empty((len(rows), count), np.float32)
             scores = partial[: len(rows)]
+        tile_cuts = np.flatnonzero(np.diff(rows) != 1) + 1 if len(rows) > 1 else ()
+        contiguous_tile = len(tile_cuts) == 0
         size = min(capacity, len(rows))
         for start in range(0, len(rows), size):
-            # Overlap the last sub-tile of a wide matrix. A short final
-            # matvec can otherwise switch to a different BLAS reduction.
-            start = min(start, len(rows) - size)
-            span = slice(start, start + size)
+            if count == 1:
+                # Overlap the last sub-tile of a wide matrix. A short final
+                # matvec can otherwise switch to a different BLAS reduction.
+                start = min(start, len(rows) - size)
+                stop = start + size
+            else:
+                stop = min(start + size, len(rows))
+            cur = stop - start
+            span = slice(start, stop)
             selected = rows[span]
-            cuts = np.flatnonzero(np.diff(selected) != 1) + 1
+            cuts = (
+                ()
+                if contiguous_tile
+                else (np.flatnonzero(np.diff(selected) != 1) + 1 if cur > 1 else ())
+            )
             slab = None
             if not len(cuts) and norms[0] is None:
                 src = int(selected[0])
@@ -974,19 +1066,26 @@ def _dense_scores(groups, queries, *, centers=False, out=None):
                 if src > len(matrix):
                     src -= len(matrix) + 1
                     matrix = matrices[1]
-                slab = matrix[src : src + size]
+                slab = matrix[src : src + cur]
             if slab is None or slab.ctypes.data % 16:
-                if buffer is None or len(buffer) < size:
-                    buffer = np.empty((size, width), np.float32)
-                slab = buffer[:size]
+                need = cur * width
+                if flat_buf is None or len(flat_buf) < need:
+                    flat_buf = _TLS.dense_buf = np.empty(
+                        max(need, (3 << 20) // 4), np.float32
+                    )
+                slab = flat_buf[:need].reshape(cur, width)
                 _gather_into(slab, matrices, selected, cuts)
             np.matmul(slab, queries, out=scores[span])
         if norms[0] is not None:
             if len(norms) == 1:
-                scale = norms[0][rows]
+                if contiguous_tile and len(rows):
+                    r0 = int(rows[0])
+                    scale = norms[0][r0 : r0 + len(rows)]
+                else:
+                    scale = norms[0][rows]
             else:
                 scale = np.empty(len(rows), np.float32)
-                _gather_into(scale, norms, rows, np.flatnonzero(np.diff(rows) != 1) + 1)
+                _gather_into(scale, norms, rows, tile_cuts)
             scores *= scale[:, None]
         if owners is None:
             written += len(rows)
@@ -1126,7 +1225,7 @@ def _matrix_scores(blocks, batch):
 def _cone_baseline_30(sims):
     """Exact capped linear quantile of the eligible, clamped dense scores."""
     n, width = sims.shape
-    if n <= 16_384:
+    if n <= 512:
         return np.minimum(0.78, np.quantile(sims, 0.30, axis=0))
 
     rank = 0.30 * (n - 1)
@@ -1153,7 +1252,7 @@ def _cone_baseline_30(sims):
         sub = col[mask]
         offset = counts[left - 1] if left else 0
         lower, upper = lo - offset, hi - offset
-        sub.partition((lower, upper))
+        sub.partition((lower,) if lower == upper else (lower, upper))
         neighbors[:, i] = sub[lower], sub[upper]
         del sub, mask
     # Interpolate just the adjacent order statistics with NumPy's own rounding
@@ -1161,9 +1260,11 @@ def _cone_baseline_30(sims):
     return np.minimum(0.78, np.quantile(neighbors, rank - lo, axis=0))
 
 
-def _pool_tiles(sims, kind, pool, *args, baseline=None, score_range=None):
+def _pool_tiles(
+    sims, kind, pool, *args, baseline=None, score_range=None, align=TILE
+):
     """Apply independent row reductions once the global cone is known."""
-    n = len(sims)
+    n, cols = sims.shape
     if kind == "dense" and n >= 8:
         base = _cone_baseline_30(sims) if baseline is None else baseline
         denom = np.maximum(1e-6, 1.0 - base)
@@ -1173,36 +1274,47 @@ def _pool_tiles(sims, kind, pool, *args, baseline=None, score_range=None):
         base = None
 
     # Limit each worker's largest double-precision array to one MiB.
-    step = min(TILE, (1 << 20) // (8 * sims.shape[1]))
+    step = min(TILE, max(1, (1 << 20) // (8 * max(1, cols))))
+
+    adj_dtype = (
+        np.result_type(sims.dtype, base.dtype, denom.dtype)
+        if base is not None
+        else sims.dtype
+    )
 
     def reduce_range(first, last):
         if score_range is not None:
             score_range(first, last)
+        adj_buf = None
+        if base is not None and last > first:
+            need = min(step, last - first) * cols
+            key = "adj_f32" if adj_dtype == np.float32 else "adj_f64"
+            adj_buf = getattr(_TLS, key, None)
+            if adj_buf is None or len(adj_buf) < need:
+                adj_buf = np.empty(max(need, 1 << 17), adj_dtype)
+                setattr(_TLS, key, adj_buf)
         for start in range(first, last, step):
-            span = slice(start, min(last, start + step))
+            stop = min(last, start + step)
+            span = slice(start, stop)
             unit = sims[span]
             if base is None:
                 pool(span, unit, unit, *args)
             else:
-                adjusted = unit - base
+                assert adj_buf is not None
+                m = stop - start
+                adjusted = adj_buf[: m * cols].reshape(m, cols)
+                np.subtract(unit, base, out=adjusted)
                 np.maximum(adjusted, 0, out=adjusted)
                 adjusted /= denom
                 pool(span, unit, adjusted, *args)
 
-    if sims.size < 1_048_576 and score_range is None:
+    if sims.size < 262_144 and score_range is None:
         reduce_range(0, n)
         return
     # NumPy releases the GIL during exp and sum. Keep complete rows on one
     # worker, with disjoint output slices and a bounded number of live tiles.
-    workers = 4 if sims.shape[1] <= 16 else 3
-    chunk = ((n + TILE * workers - 1) // (TILE * workers)) * TILE
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        jobs = [
-            executor.submit(reduce_range, i, min(i + chunk, n))
-            for i in range(0, n, chunk)
-        ]
-        for job in jobs:
-            job.result()
+    workers = 2 if n < 65_536 else (6 if cols <= 16 else 4)
+    _run_parallel(n, align, workers, reduce_range)
 
 
 def _probe_lists(ivf, refs, depth):
@@ -1237,6 +1349,62 @@ def _probe_lists(ivf, refs, depth):
     return selected
 
 
+def _expand_ivf_lists(list_indptr: np.ndarray, lists: np.ndarray) -> np.ndarray:
+    """Materialize physical IVF positions for selected clusters via merged spans."""
+    chosen = np.flatnonzero(lists)
+    if not len(chosen):
+        return np.empty(0, dtype=np.int32)
+    starts = list_indptr[chosen]
+    stops = list_indptr[chosen + 1]
+    keep = stops > starts
+    if not keep.all():
+        starts, stops = starts[keep], stops[keep]
+        if not len(starts):
+            return np.empty(0, dtype=np.int32)
+    if len(starts) > 1:
+        gap = starts[1:] != stops[:-1]
+        starts = np.r_[starts[0], starts[1:][gap]]
+        stops = np.r_[stops[:-1][gap], stops[-1]]
+    total = int((stops - starts).sum())
+    positions = np.empty(total, dtype=np.int32)
+    cursor = 0
+    for s, e in zip(starts.tolist(), stops.tolist(), strict=True):
+        cnt = e - s
+        positions[cursor : cursor + cnt] = np.arange(s, e, dtype=np.int32)
+        cursor += cnt
+    return positions
+
+
+def _missing_ascending_rows(rows: np.ndarray, width: int) -> np.ndarray | None:
+    """Locate a small number of missing [0, width) integers in O(gaps * log N)."""
+    n = len(rows)
+    gaps = width - n
+    if gaps <= 0 or gaps > 32 or not n or rows.strides[0] <= 0:
+        return None
+    if int(rows[0]) < 0 or int(rows[-1]) >= width:
+        return None
+    missing = []
+    stack = [(0, n, 0, width)]
+    while stack:
+        lo_i, hi_i, lo_v, hi_v = stack.pop()
+        if (hi_v - lo_v) - (hi_i - lo_i) <= 0:
+            continue
+        if lo_i == hi_i:
+            missing.extend(range(lo_v, hi_v))
+            continue
+        mid = (lo_i + hi_i) >> 1
+        val = int(rows[mid])
+        if val < lo_v or val >= hi_v:
+            return None
+        if (hi_v - (val + 1)) - (hi_i - (mid + 1)) > 0:
+            stack.append((mid + 1, hi_i, val + 1, hi_v))
+        if (val - lo_v) - (mid - lo_i) > 0:
+            stack.append((lo_i, mid, lo_v, val))
+    if len(missing) != gaps:
+        return None
+    return np.asarray(missing, dtype=np.int32)
+
+
 def _ivf_signal(docs, indices, space, refs, budget):
     """Score selected base slabs and every eligible delta row, in physical order."""
     segment = getattr(docs, "_segment", None)
@@ -1262,10 +1430,14 @@ def _ivf_signal(docs, indices, space, refs, budget):
     assert base.doc_to_pos is not None
     width = len(base.doc_to_pos)
     inverse = None
+    missing = None
     if composite or not docs.is_public_full or len(docs) != width:
-        extra = segment.delta.n if composite and segment.delta is not None else 0
-        inverse = np.full(width + extra, -1, dtype=np.int32)
-        inverse[rows] = indices
+        if not composite and n == len(docs):
+            missing = _missing_ascending_rows(rows, width)
+        if missing is None:
+            extra = segment.delta.n if composite and segment.delta is not None else 0
+            inverse = np.full(width + extra, -1, dtype=np.int32)
+            inverse[rows] = indices
 
     delta_slots = np.flatnonzero(rows < 0) if composite else ()
     k = len(ivf.centroids)
@@ -1275,12 +1447,38 @@ def _ivf_signal(docs, indices, space, refs, budget):
         if depth == k:
             return None
         lists = _probe_lists(ivf, refs, depth)
-        positions = np.flatnonzero(np.repeat(lists, sizes)).astype(np.int32)
-        slots = ivf.pos_to_doc_row[positions]
-        if inverse is not None:
-            slots = inverse[slots]
+        raw_count = int(sizes[lists].sum())
+        if raw_count + len(delta_slots) < target:
+            depth = min(k, 2 * depth)
+            continue
+        positions = _expand_ivf_lists(ivf.list_indptr, lists)
+        doc_rows = ivf.pos_to_doc_row[positions]
+        if missing is not None:
+            if len(missing) == 1:
+                m0 = missing[0]
+                valid = doc_rows != m0
+                if not valid.all():
+                    positions, doc_rows = positions[valid], doc_rows[valid]
+                slots = (doc_rows - (doc_rows > m0)).astype(np.int32, copy=False)
+            else:
+                idx = np.searchsorted(missing, doc_rows)
+                hit = (idx < len(missing)) & (
+                    missing[np.minimum(idx, len(missing) - 1)] == doc_rows
+                )
+                if hit.any():
+                    keep = ~hit
+                    positions, doc_rows, idx = (
+                        positions[keep],
+                        doc_rows[keep],
+                        idx[keep],
+                    )
+                slots = (doc_rows - idx).astype(np.int32, copy=False)
+        elif inverse is not None:
+            slots = inverse[doc_rows]
             valid = slots >= 0
             positions, slots = positions[valid], slots[valid]
+        else:
+            slots = doc_rows
         if len(slots) + len(delta_slots) >= target:
             break
         depth = min(k, 2 * depth)
@@ -1290,13 +1488,20 @@ def _ivf_signal(docs, indices, space, refs, budget):
     # The calibration sample spans document order, independent of the
     # chosen lists. Replace a very selective sketch with eligible quantiles.
     sketch_pos = ivf.sketch_pos
-    if inverse is not None:
+    if missing is not None:
+        s_docs = ivf.pos_to_doc_row[sketch_pos]
+        sketch_pos = (
+            sketch_pos[s_docs != missing[0]]
+            if len(missing) == 1
+            else sketch_pos[~np.isin(s_docs, missing)]
+        )
+    elif inverse is not None:
         sketch_pos = sketch_pos[inverse[ivf.pos_to_doc_row[sketch_pos]] >= 0]
     if len(sketch_pos) < 128 or len(delta_slots):
         sample = indices[np.linspace(0, n - 1, min(n, 4096), dtype=np.int32)]
         sketch = _index_rows(docs, sample, space, segment.indexes)
     else:
-        sketch = ((base, slice(None), sketch_pos),)
+        sketch = ((base, slice(None), np.sort(sketch_pos)),)
 
     if len(delta_slots):
         delta = index.delta
@@ -1314,25 +1519,42 @@ def _ivf_signal(docs, indices, space, refs, budget):
     signal = _score_groups(docs, slots, space, refs, groups, sketch)
     # fuse and evidence require sorted request indices. Keep the much
     # larger vector reads contiguous and reorder only the scalar outputs.
-    offsets = np.full(len(docs), -1, np.int32)
+    doc_len = len(docs)
+    obuf = getattr(_TLS, "offsets_buf", None)
+    if obuf is None or len(obuf) < doc_len:
+        obuf = _TLS.offsets_buf = np.empty(doc_len, dtype=np.int32)
+    offsets = obuf[:doc_len]
+    offsets.fill(-1)
     offsets[slots] = np.arange(len(slots), dtype=np.int32)
     present = offsets >= 0
     ordered = np.flatnonzero(present).astype(np.int32)
     order = offsets[ordered]
-    if n == len(docs):
+    if n == doc_len:
         skipped = ~present
     else:
-        skipped = np.zeros(len(docs), dtype=bool)
+        skipped = np.zeros(doc_len, dtype=bool)
         skipped[indices] = ~present[indices]
+    has_neg = any(w < 0 for _, w in refs)
+    raw_ord = signal.raw[order]
+    if has_neg:
+        neg_ord = signal.negative[order]
+    else:
+        zbuf = getattr(_TLS, "zeros_f64", None)
+        if zbuf is None or len(zbuf) < len(order):
+            zbuf = np.zeros(max(len(order), TILE), dtype=np.float64)
+            zbuf.flags.writeable = False
+            _TLS.zeros_f64 = zbuf
+        neg_ord = zbuf[: len(order)]
     return Signal(
         "dense",
         ordered,
-        signal.raw[order],
-        signal.similarity[order],
+        raw_ord,
+        np.clip(raw_ord, 0.0, 1.0),
         signal.positive[order],
-        signal.negative[order],
+        neg_ord,
         skipped,
         signal.probe_units,
+        _zero_neg=not has_neg,
     )
 
 
@@ -1398,26 +1620,55 @@ def _score_groups(docs, indices, space, refs, groups, sketch=None):
     def pool_batch(batch, pool, *args):
         nonlocal probe_units
         baseline = None
+        queries = None
         if sketch is not None:
             queries = np.stack([v for v, _ in batch]).T
             sample = _dense_scores(sketch, queries)
             baseline = _cone_baseline_30(np.clip(sample, 0.0, 1.0, out=sample))
         score_range = None
-        if sketch is not None and len(groups) == 1 and n >= 4 * TILE and len(batch) > 1:
-            # With the global sketch already scored, the same workers can
-            # multiply and pool disjoint, list-ordered rows in a single pass.
+        align = TILE
+        if (
+            kind == "dense"
+            and groups
+            and len(groups) == 1
+            and groups[0][0].starts is None
+            and n >= 4 * TILE
+            and len(batch) > 1
+        ):
+            if queries is None:
+                queries = np.stack([v for v, _ in batch]).T
             index, _, positions = groups[0]
-            # Short batches benefit from contiguous columns for the repeated
-            # per-interest operations. Keep longer row reductions contiguous.
-            sims = np.empty(
-                (n, len(batch)), np.float32, order="F" if len(batch) < 8 else "C"
-            )
+            cols = len(batch)
+            align = _dense_capacity(queries.shape[0], cols)
+            f_order = sketch is not None and cols < 8
+            need = n * cols
+            if not f_order and need * 4 <= 16 << 20:
+                bkey = (
+                    "sims_pos_buf"
+                    if pool is pool_positive and not multiple
+                    else "sims_buf"
+                )
+                sbuf = getattr(_TLS, bkey, None)
+                if sbuf is None or len(sbuf) < need:
+                    sbuf = np.empty(need, np.float32)
+                    setattr(_TLS, bkey, sbuf)
+                sims = sbuf[:need].reshape(n, cols)
+            else:
+                sims = np.empty(
+                    (n, cols), np.float32, order="F" if f_order else "C"
+                )
 
-            def score_range(first, last):
+            def fill_range(first, last):
                 span = slice(first, last)
                 tile = ((index, slice(None), positions[span]),)
                 _dense_scores(tile, queries, out=sims[span])
                 dense_units(sims[span], span)
+
+            if sketch is None:
+                workers = 2 if n < 65_536 else (6 if cols <= 16 else 4)
+                _run_parallel(n, align, workers, fill_range)
+            else:
+                score_range = fill_range
         else:
             sims = similarities(batch)
         # Reuse this batch to screen interest matches during shortlisting.
@@ -1430,7 +1681,15 @@ def _score_groups(docs, indices, space, refs, groups, sketch=None):
             and sims.nbytes <= 16 << 20
         ):
             probe_units = indices, sims
-        _pool_tiles(sims, kind, pool, *args, baseline=baseline, score_range=score_range)
+        _pool_tiles(
+            sims,
+            kind,
+            pool,
+            *args,
+            baseline=baseline,
+            score_range=score_range,
+            align=align,
+        )
 
     pos_refs = [r for r in refs if r[1] > 0]
     neg_refs = [r for r in refs if r[1] < 0]
@@ -1456,18 +1715,23 @@ def _score_groups(docs, indices, space, refs, groups, sketch=None):
             if unit is adj and not multiple
             else adj.max(axis=1).astype(np.float64, copy=False)
         )
-        best = (
-            peak
-            if unit_weights
-            else (adj * pw).max(axis=1).astype(np.float64, copy=False)
-        )
+        # Only a tile of the log-sum-exp and weighted scores is float64.
+        need = adj.size
+        gbuf = getattr(_TLS, "gates_buf", None)
+        if gbuf is None or len(gbuf) < need:
+            gbuf = _TLS.gates_buf = np.empty(max(need, 1 << 17), np.float64)
+        gates = gbuf[:need].reshape(adj.shape)
+        if unit_weights:
+            best = peak
+        else:
+            np.multiply(adj, pw, out=gates)
+            best = gates.max(axis=1)
         if multiple:
             peak = np.maximum(peak, pmax[span])
             rescale = np.exp((pmax[span] - peak) / 0.06)
         if multiple or neg_refs:
             pmax[span] = peak
-        # Only a tile of the log-sum-exp and weighted scores is float64.
-        gates = adj - peak[:, None]
+        np.subtract(adj, peak[:, None], out=gates)
         gates /= 0.06
         np.exp(gates, out=gates)
         if not unit_weights:
@@ -1547,27 +1811,51 @@ def _top_k_stable(order, values, k):
     ]
 
 
-def fuse(n, signals, weights):
+def fuse(n, signals, weights, *, need_matched=True, out=None):
     if len(signals) == 1:
         name, signal = next(iter(signals.items()))
         # rank_scores supplies a sorted subset of eligible positions.
         if not weights or weights[name] == 1:
-            total = signal.score
-            np.clip(total, -1.0, 1.0, out=total)
+            if signal._zero_neg:
+                total = np.clip(signal.positive, -1.0, 1.0)
+            else:
+                total = signal.score
+                np.clip(total, -1.0, 1.0, out=total)
             if len(signal.indices) == n:
-                return total, np.ones(n, dtype=bool)
-            scores = np.zeros(n)
-            matched = np.zeros(n, dtype=bool)
+                return total, (np.ones(n, dtype=bool) if need_matched else None)
+            if out is not None and len(out) >= n:
+                scores = out[:n]
+                scores.fill(0.0)
+            else:
+                scores = np.zeros(n)
             scores[signal.indices] = total
-            matched[signal.indices] = True
+            matched = None
+            if need_matched:
+                matched = np.zeros(n, dtype=bool)
+                matched[signal.indices] = True
             return scores, matched
-    sums = np.zeros(n)
+    if out is not None and len(out) >= n:
+        sums = out[:n]
+        sums.fill(0.0)
+    else:
+        sums = np.zeros(n)
     mass = np.zeros(n)
     for space, signal in signals.items():
         w = weights[space] if weights else 1.0
         sums[signal.indices] += np.clip(signal.score, -1.0, 1.0) * w
         mass[signal.indices] += w
-    return np.divide(sums, mass, out=sums, where=mass > 0), mass > 0
+    return np.divide(sums, mass, out=sums, where=mass > 0), (
+        mass > 0 if need_matched else None
+    )
+
+
+def _apply_adjust(scores, adjust):
+    if scores is None:
+        return adjust
+    nz = np.flatnonzero(adjust)
+    if len(nz):
+        scores[nz] += adjust[nz]
+    return scores
 
 
 def rank_scores(
@@ -1611,12 +1899,18 @@ def rank_scores(
     if skipped is not None:
         # Never let a neutral default from an unprobed list win over a
         # measured negative score. Keep rows genuinely missing this space.
-        order = order[np.flatnonzero(~skipped[order])]
+        order = order[~skipped[order]]
     candidates = order
     if cascade:
         initial, matched = fuse(n, signals, weights)
+        assert matched is not None
         keep = np.zeros(n, dtype=bool)
-        prelim = initial + adjust
+        nz = np.flatnonzero(adjust)
+        if len(nz):
+            prelim = initial.copy()
+            prelim[nz] += adjust[nz]
+        else:
+            prelim = initial
         keep[_top_k_stable(order, prelim[order], budget)] = True
         keep[shortlist(order, prelim)] = True
         for channel in signals.values():
@@ -1637,7 +1931,10 @@ def rank_scores(
             indices = indices[keep[indices]]
         if len(indices):
             signals[space] = score(docs, indices, space, refs[space], indexes)
-    scores = fuse(n, signals, weights)[0] + adjust if signals else adjust
+    scores = _apply_adjust(
+        fuse(n, signals, weights, need_matched=False)[0] if signals else None,
+        adjust,
+    )
     return scores, candidates, signals
 
 

@@ -20,7 +20,7 @@ def db(tmp_path):
         yield conn
 
 
-@pytest.mark.parametrize("n", [20_000, 25_000, 100_000])
+@pytest.mark.parametrize("n", [4001, 4096, 20_000, 25_000, 100_000])
 def test_cone_baseline_is_exact(n):
     rng = np.random.default_rng(n)
     shape = (n, 16)

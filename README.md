@@ -255,7 +255,8 @@ for repeatable measurements. On shared runners, append `--report-only-timings` t
 the pytest command to report missed timing targets as warnings. All workloads
 still run and correctness, memory, and concurrency assertions remain mandatory.
 
-The [CI workflow](.github/workflows/ci.yml) uses this mode on Ubuntu and macOS,
+The [CI workflow](.github/workflows/ci.yml) runs on Ubuntu for every push and pull
+request (and adds macOS on release tags, scheduled runs, and manual dispatches),
 limits BLAS to one thread per operation, runs the offline examples and benchmark,
 and tests a wheel built from the source distribution in a fresh environment.
 
