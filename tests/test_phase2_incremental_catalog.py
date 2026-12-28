@@ -375,7 +375,7 @@ def test_change_log_is_bounded(db):
     assert current.docs["a"]["revision"] == 4352
 
 
-def test_single_refresh_under_15_ms(db, tmp_path):
+def test_single_refresh_under_15_ms(db, tmp_path, check_timing):
     core = engine.Engine()
     body = {"visibility": "public", "parts": [{"space_id": "d", "vector": [9] * 384}]}
     with db:
@@ -398,4 +398,4 @@ def test_single_refresh_under_15_ms(db, tmp_path):
         elapsed_ms = (time.perf_counter() - start) * 1000
     assert current.base is original.base and current.delta.n == 1
     assert current.docs["d0"]["revision"] == 2
-    assert elapsed_ms < 15
+    check_timing("Single document refresh", elapsed_ms, 15)

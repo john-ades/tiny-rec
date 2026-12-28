@@ -240,14 +240,24 @@ uv run --locked --group eval python -m evals bench --fast-load --documents 25000
 
 ## Development
 
-Run the full CI verification pipeline locally (313 tests, Ruff lint, `ty` typecheck, offline examples, and isolated wheel build):
+Run the core checks locally with Python 3.11 and the locked development tools.
 
 ```sh
-uv run --locked --group eval pytest -q
-uvx ruff check src evals examples simulations tests
-uvx ty check src evals examples simulations tests
+uv sync --locked --group dev --group eval --python 3.11
+uv run --no-sync ruff check src evals examples simulations tests
+uv run --no-sync ty check src evals examples simulations tests
+uv run --no-sync pytest -q -ra --durations=10
 uv build
 ```
+
+By default, pytest enforces latency and throughput targets. Run on an idle machine
+for repeatable measurements. On shared runners, append `--report-only-timings` to
+the pytest command to report missed timing targets as warnings. All workloads
+still run and correctness, memory, and concurrency assertions remain mandatory.
+
+The [CI workflow](.github/workflows/ci.yml) uses this mode on Ubuntu and macOS,
+limits BLAS to one thread per operation, runs the offline examples and benchmark,
+and tests a wheel built from the source distribution in a fresh environment.
 
 ---
 

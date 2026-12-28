@@ -128,7 +128,13 @@ def test_pooling_matches_full_array_calculation(db):
     def batches(offset):
         for start in range(offset, offset + 35, 32):
             batch = slice(start, min(start + 32, offset + 35))
-            sims = (matrix @ queries[batch].T) * bank.inv_norms[:, None]
+            # BLAS can round float32 dots differently for different row counts.
+            # Match the input tile shapes, then pool the entire array independently.
+            sims = np.vstack([
+                matrix[i : i + retrieval.TILE] @ queries[batch].T
+                for i in range(0, n, retrieval.TILE)
+            ])
+            sims *= bank.inv_norms[:, None]
             np.maximum(raw, sims.max(axis=1), out=raw)
             unit = np.clip(sims, 0, 1)
             base = np.minimum(0.78, np.quantile(unit, 0.30, axis=0))
@@ -408,7 +414,7 @@ def test_mixed_interest_dtypes_preserve_each_dot_product(db):
     assert chosen[0] == row
 
 
-def test_warm_hidden_item_and_allowlist(db):
+def test_warm_hidden_item_and_allowlist(db, check_timing):
     core = engine.Engine()
     with db:
         engine.write_policy(db, "app", "home", {"revision": 1, "actions": {}})
@@ -440,7 +446,7 @@ def test_warm_hidden_item_and_allowlist(db):
     public = {"mode": "public"}
     assert draw(0, public)["retrieval"]["scored"]["dense"] == 49_999
     times = [draw(i, public)["timing_ms"]["before_decision_write"] for i in range(1, 8)]
-    assert statistics.median(times) < 25.0, times
+    check_timing("50k warm retrieval p50", statistics.median(times), 25.0)
 
     # Trace separately from the latency measurement. A single gathered copy
     # of the full float16 bank would exceed the budget for either request.

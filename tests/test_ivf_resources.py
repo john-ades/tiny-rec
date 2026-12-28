@@ -53,7 +53,7 @@ def _populate_topics(db, n, width):
         )
 
 
-def test_large_ivf_heap_and_warm_latency(tmp_path):
+def test_large_ivf_heap_and_warm_latency(tmp_path, check_timing):
     path = tmp_path / "topics.sqlite"
     store.initialize(path)
     core = engine.Engine(vector_dtype="float16", ivf_min_docs=150_000)
@@ -117,4 +117,4 @@ def test_large_ivf_heap_and_warm_latency(tmp_path):
             f"{audit['retrieval']['scored']['dense']} rows scored, "
             f"warm p50 {median:.2f} ms"
         )
-        assert median < 25.0, elapsed
+        check_timing("250k IVF warm p50", median, 25.0)

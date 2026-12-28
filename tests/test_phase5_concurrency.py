@@ -233,7 +233,7 @@ def test_eight_http_workers_share_one_wal_and_trial(tmp_path, monkeypatch):
         assert not report.get("inconsistent") and "guards" in report
 
 
-def test_four_workers_improve_warm_throughput(tmp_path):
+def test_four_workers_improve_warm_throughput(tmp_path, check_timing):
     path = tmp_path / "warm.sqlite"
     store.initialize(path)
     core = engine.Engine()
@@ -261,4 +261,4 @@ def test_four_workers_improve_warm_throughput(tmp_path):
                 list(pool.map(draw, requests))
                 times[workers].append(perf_counter() - start)
         assert db.execute("SELECT COUNT(*) FROM decisions").fetchone()[0] == next(ids)
-        assert median(times[4]) < median(times[1]), times
+        check_timing("Four workers vs one", median(times[4]), median(times[1]), "s")
