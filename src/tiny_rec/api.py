@@ -3,6 +3,7 @@
 import json
 import sqlite3
 import time
+from contextlib import closing, contextmanager
 from functools import lru_cache
 from importlib.resources import files
 
@@ -12,7 +13,7 @@ from fastapi.responses import JSONResponse
 from jsonschema import Draft202012Validator, FormatChecker
 from starlette.concurrency import run_in_threadpool
 
-from . import adaptive, engine
+from . import adaptive, engine, retrieval
 from .store import connect, initialize, packed
 
 CONTRACT = yaml.safe_load(files("tiny_rec").joinpath("openapi.yaml").read_text())
@@ -57,12 +58,20 @@ def _normalize_credentials(credentials):
     return normalized
 
 
-def create_app(db_path, credentials, clock=None, *, max_body_bytes=MAX_BODY_BYTES):
+def create_app(
+    db_path,
+    credentials,
+    clock=None,
+    *,
+    max_body_bytes=MAX_BODY_BYTES,
+    vector_dtype: engine.VectorDType = "float16",
+    ivf_min_docs: int = retrieval.DEFAULT_IVF_MIN_DOCS,
+):
     if max_body_bytes <= 0:
         raise ValueError("max_body_bytes must be positive.")
     auth_table = _normalize_credentials(credentials)
+    core = engine.Engine(vector_dtype=vector_dtype, ivf_min_docs=ivf_min_docs)
     initialize(db_path)
-    core = engine.Engine()
     now = clock or time.time
 
     api = FastAPI(title="Tiny Rec", lifespan=adaptive.lifespan(db_path, now))
@@ -138,19 +147,20 @@ def create_app(db_path, credentials, clock=None, *, max_body_bytes=MAX_BODY_BYTE
             )
         return data
 
-    def tx(fn, *args):
+    def open_db():
         try:
-            db = connect(db_path)
+            return connect(db_path)
         except sqlite3.OperationalError:
             raise engine.Failure(
                 503,
                 "unavailable",
                 "Storage is temporarily unavailable; preserve IDs on retry.",
             ) from None
+
+    @contextmanager
+    def handle_busy():
         try:
-            with db:
-                db.execute("BEGIN IMMEDIATE")
-                return fn(db, *args)
+            yield
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
             if "locked" in msg or "busy" in msg:
@@ -160,8 +170,11 @@ def create_app(db_path, credentials, clock=None, *, max_body_bytes=MAX_BODY_BYTE
                     "Storage is temporarily busy; preserve IDs on retry.",
                 ) from None
             raise
-        finally:
-            db.close()
+
+    def tx(fn, *args):
+        with handle_busy(), closing(open_db()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            return fn(db, *args)
 
     @api.put("/v1/documents/{document_id}")
     async def document(document_id: str, request: Request):
@@ -209,7 +222,8 @@ def create_app(db_path, credentials, clock=None, *, max_body_bytes=MAX_BODY_BYTE
 
         def run():
             b = parse_payload(raw, "RecommendRequest")
-            return tx(core.recommend, auth["app"], b, now())
+            with handle_busy():
+                return core.recommend_concurrent(open_db, auth["app"], b, now())
 
         return await run_in_threadpool(run)
 

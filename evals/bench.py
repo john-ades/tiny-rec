@@ -1,4 +1,4 @@
-"""Small local workload benchmark. Never writes to a supplied database."""
+"""Local workload benchmark. Never writes to a supplied database."""
 
 import importlib.metadata
 import platform
@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 from packaging.requirements import Requirement
 
-from tiny_rec import bandit, learning, store
+from tiny_rec import bandit, engine, learning, retrieval, store, vectors
 
 from .metrics import distribution
 
@@ -98,6 +98,62 @@ def _bytes(db):
     )
 
 
+def _batched_load(db, documents, batch_size, load):
+    """Measure per-document throughput and per-transaction latency separately."""
+    batches = (documents + batch_size - 1) // batch_size
+
+    def publish(i):
+        start = i * batch_size
+        with db:
+            load(start, min(start + batch_size, documents))
+
+    stats = timed(publish, batches)
+    stats["batch_size"] = batch_size
+    stats["batch_ms"] = stats.pop("ms")
+    stats["per_second"] = documents / stats["wall_s"]
+    stats["cpu_ms_per_op"] *= batches / documents
+    return stats
+
+
+def _load_dense(db, documents, dimensions, rng):
+    """Populate a fresh benchmark DB with the same normalized rows as HTTP."""
+    space = "benchmark-vectors-v1"
+    layout = store.packed([[space, "dense", dimensions, [1]]])
+    # Reuse a bounded host vocabulary. Inferring singleton clusters for a
+    # million random vectors would dominate the retrieval benchmark.
+    tags = [
+        store.packed({"visibility": "public", "metadata": {"cluster": str(i)}})
+        for i in range(min(documents, 4096))
+    ]
+
+    def load(start, stop):
+        if start == 0:
+            db.execute(
+                "INSERT INTO embedding_spaces VALUES ('bench',?,'dense',?)",
+                (space, dimensions),
+            )
+        bank = vectors.unit(rng.normal(size=(stop - start, dimensions)))
+        # These synthetic rows have no original HTTP request to fingerprint.
+        db.executemany(
+            """INSERT INTO documents(app,id,revision,body,vectors,length,vector_layout)
+               VALUES ('bench',?,1,?,?,0,?)""",
+            (
+                (f"d{i}", tags[i % len(tags)], memoryview(row), layout)
+                for i, row in enumerate(bank, start)
+            ),
+        )
+        now = time.time()
+        db.executemany(
+            "INSERT INTO published VALUES ('bench',?,?)",
+            ((f"d{i}", now) for i in range(start, stop)),
+        )
+        db.execute("INSERT OR REPLACE INTO catalogs VALUES ('bench',?)", (stop,))
+
+    # Bound the temporary float64 matrices allocated by unit normalization.
+    batch_size = max(1, min(2048, 1_048_576 // dimensions))
+    return _batched_load(db, documents, batch_size, load)
+
+
 def benchmark(
     documents=100,
     requests=25,
@@ -109,6 +165,8 @@ def benchmark(
     terms=0,
     rows=0,
     retrieval_mode="cascade",
+    ivf_min_docs=retrieval.DEFAULT_IVF_MIN_DOCS,
+    fast_load=False,
 ):
     import psutil
     from fastapi.testclient import TestClient
@@ -133,7 +191,7 @@ def benchmark(
             }
         }
         start = time.perf_counter()
-        app = create_app(path, token)
+        app = create_app(path, token, ivf_min_docs=ivf_min_docs)
         startup = time.perf_counter() - start
         encoder = None
         if granite:
@@ -146,7 +204,8 @@ def benchmark(
             closing(store.connect(path)) as db,
         ):
             mixed = bool(terms or rows)
-            extra = {}
+            host_groups = mixed or fast_load
+            extra: dict = {}
             client.put(
                 "/v1/surfaces/home/policy",
                 json={
@@ -160,7 +219,7 @@ def benchmark(
             ).raise_for_status()
             initial = _bytes(db)
 
-            def publish(i):
+            def document(i):
                 topic = (
                     "tomatoes",
                     "photography",
@@ -208,17 +267,34 @@ def benchmark(
                     )
                 if mixed and i == 0:
                     extra["seed_vectors"] = parts
+                return {
+                    "revision": 1,
+                    "visibility": "public",
+                    "parts": parts,
+                    **({"metadata": {"cluster": str(i)}} if host_groups else {}),
+                }
+
+            def publish(i):
                 client.put(
                     f"/v1/documents/d{i}",
-                    json={
-                        "revision": 1,
-                        "visibility": "public",
-                        "parts": parts,
-                        **({"metadata": {"cluster": str(i)}} if mixed else {}),
-                    },
+                    json=document(i),
                 ).raise_for_status()
 
-            indexing = timed(publish, documents)
+            if fast_load and not mixed:
+                # A cold request without a reference would skip dense retrieval.
+                extra["seed_document_ids"] = ["d0"]
+            if not fast_load:
+                indexing = timed(publish, documents)
+            elif not (mixed or granite):
+                indexing = _load_dense(db, documents, dimensions, rng)
+            else:
+                loader = engine.Engine(ivf_min_docs=ivf_min_docs)
+
+                def load(start, stop):
+                    for i in range(start, stop):
+                        loader.document(db, "bench", f"d{i}", 1, document(i))
+
+                indexing = _batched_load(db, documents, 1024, load)
             published = _bytes(db)
             responses = {}
 
@@ -288,6 +364,11 @@ def benchmark(
             restart = timed(lambda _: store.initialize(path), 1)
             integrity = db.execute("PRAGMA quick_check").fetchone()[0]
             loaded_with_users = process.memory_info().rss
+            cold_retrieval = store.loads(
+                db.execute(
+                    "SELECT audit FROM decisions WHERE app='bench' AND request_id='-1'"
+                ).fetchone()[0]
+            )["retrieval"]
             return {
                 "documents": documents,
                 "requests": requests,
@@ -298,9 +379,12 @@ def benchmark(
                     "terms": terms,
                     "rows": rows,
                     "mode": retrieval_mode,
-                    "seeded": mixed,
-                    "host_groups": mixed,
+                    "seeded": bool(extra),
+                    "host_groups": host_groups,
+                    "ivf_min_docs": ivf_min_docs,
+                    "fast_load": fast_load,
                 },
+                "retrieval": cold_retrieval,
                 "encoder": "granite" if granite else "precomputed_vectors",
                 "host": platform.platform(),
                 "startup_s": startup,

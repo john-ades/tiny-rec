@@ -1,11 +1,10 @@
 """Read a consistent snapshot of a single application, surface and policy revision."""
 
 import json
-import zlib
 from collections import Counter, defaultdict
 from functools import lru_cache
 
-from tiny_rec import bandit, learning, store
+from tiny_rec import bandit, feed, learning, store
 
 from . import causal, models
 from .cohorts import Trajectories
@@ -139,14 +138,7 @@ def evaluate(
 
     @lru_cache(maxsize=8)
     def inventory(key):
-        row = db.execute(
-            "SELECT payload FROM feed_inventories WHERE id=? AND app=?", (key, scope[0])
-        ).fetchone()
-        if not row:
-            raise ValueError("missing historical inventory")
-        return {
-            i: (rev, g, born) for i, rev, g, born in json.loads(zlib.decompress(row[0]))
-        }
+        return feed.load_inventory(db, scope[0], key)
 
     trajectories = Trajectories()
     all_docs = set()

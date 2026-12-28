@@ -41,6 +41,7 @@ Credentials may be supplied via `--credentials FILE` or as a JSON string in the 
 - Each key must be a non-empty string containing **no whitespace** (`Authorization: Bearer <token>`).
 - Each value must specify a non-empty string `"app"` and a list of `"scopes"` drawn from the five valid scopes below.
 - Multiple tokens may map to the same `"app"` with different least-privilege scopes (for example, separating catalog publishers, frontend feed servers, and backend order/outcome webhooks).
+- **Horizontal Sharding Boundary**: Because every SQLite table, embedding space, actor profile, and model registry entry is strictly partitioned by `"app"` with zero cross-app state, multi-tenant platforms can shard `"app"` namespaces horizontally across any number of independent `tiny-rec serve` nodes behind a stateless L7 HTTP proxy without changing a single request payload; see [Horizontal & Multi-Core Scaling Architecture](architecture.md#6-horizontal--multi-core-scaling-architecture).
 - Request bodies are streamed and capped at **16 MiB** (`16,777,216` bytes) by default (`max_body_bytes` in `create_app`), and all JSON numbers must be finite IEEE-754 values (`NaN` and `Infinity` are rejected with HTTP `400 invalid_json`).
 
 | HTTP Endpoint | Required Scope | Summary |
@@ -171,7 +172,9 @@ New surfaces created in Tiny Rec `1.0` (and `0.2`) default to **dense-first rout
 | `adaptive: true` *(default on new unweighted dense-first surfaces with nonzero `objective`)* | Logs post-selection `shadow_signals` on non-dense spaces and enables off-path VW challenger screening and 14-day 10% randomized trials. Can also opt pre-upgrade surfaces into dense-first adaptive learning. |
 | `adaptive: false` | Keeps dense-first (or configured) retrieval fixed without background training or trials. |
 | `space_weights: {"space-a": 2.0, ...}` | Explicitly selects active spaces and strictly positive relative weights. Overrides `dense_first` and disables autonomous VW trials. |
-| `retrieval_mode: "cascade"` *(default)* \| `"exact"` | Controls whether `multivector` MaxSim scores only a bounded first-stage shortlist (`cascade`) or every comparable eligible document (`exact`). |
+| `retrieval_mode: "cascade"` *(default)* \| `"exact"` | `cascade` can probe large dense indexes and shortlist before MaxSim. `exact` exhaustively scores every comparable eligible document. |
+
+On large single-part dense spaces, `cascade` uses approximate search. The server builds the index at 150,000 documents per space by default. Authorization, hidden items and live updates apply before ranking. Approximation can change the candidate set and the calibrated priors. The recorded probabilities still describe the actual draw from the resulting pool. See [large dense catalogs](operations.md#large-dense-catalogs) for settings and benchmarking.
 
 #### Within-Space & Cross-Space Scoring Mechanics
 
@@ -206,7 +209,7 @@ printf '%s\n' "$FEED" | jq .
 
 | Field | Type | Required | Description |
 | --- | --- | :---: | --- |
-| `request_id` | `string` ($\ge 1$ char) | Yes | Client-generated idempotency key unique within `app`. Replays exact response for 24h while items remain eligible at pinned revisions. |
+| `request_id` | `string` ($\ge 1$ char) | Yes | Client-generated idempotency key unique within `app`. Replays exact response for 24h from a lock-free WAL read snapshot (without acquiring a write lock) while items remain eligible at pinned revisions. |
 | `actor` | `{"kind": "user"\|"guest", "id": string}` | Yes | Qualified identity (`user:<id>` and `guest:<id>` maintain separate profiles). Keep stable across surfaces within an app. |
 | `surface` | `string` | Yes | Target surface name (must have a published policy). |
 | `limit` | `integer` (`1..1000`) | Yes | Maximum number of ranked items to return. |
@@ -357,7 +360,7 @@ An optional `feed` object in `PUT /v1/surfaces/{surface}/policy` configures cand
 | `dense_first` | `true` *(new)* | `boolean` | Route via comparable dense spaces initially; falls back when no dense match exists. |
 | `adaptive` | `true` *(new)* | `boolean` | Enable shadow signal measurement and background VW trial lifecycle when a nonzero `objective` is set. |
 | `space_weights` | *(omitted)* | `{space_id: >0}` | Fixed relative weights overriding `dense_first` and disabling `adaptive` automation. |
-| `retrieval_mode` | `"cascade"` | `"cascade"` \| `"exact"` | Shortlist before MaxSim (`cascade`) vs. exhaustive MaxSim over all eligible items (`exact`). |
+| `retrieval_mode` | `"cascade"` | `"cascade"` \| `"exact"` | Use dense probes and shortlist before MaxSim (`cascade`) or score every eligible match (`exact`). |
 | `diverse` | `true` | `boolean` | Round-robin across distinct clusters first, avoid adjacent cluster repeats, and separate cross-cluster pairs $\ge \text{similarity}$. |
 | `strict` | `false` | `boolean` | Hard cap of 1 item per cluster (may return fewer than `limit` items). Requires `diverse: true`. |
 | `prefer_unseen` | `true` | `boolean` | Prefer items neither seen (`$visible`), interacted with, nor passed as `seed_document_ids`, and subtract `0.35` from the prior of items shown within `recent_seconds`. |

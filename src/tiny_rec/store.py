@@ -21,8 +21,14 @@ def digest(obj):
     return hashlib.sha256(packed(obj).encode()).hexdigest()
 
 
+class Connection(sqlite3.Connection):
+    """Allow weak references for connection-local, uncommitted catalog reads."""
+
+    __slots__ = ("__weakref__",)
+
+
 def connect(path):
-    db = sqlite3.connect(path, timeout=30)
+    db = sqlite3.connect(path, timeout=30, factory=Connection)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("PRAGMA busy_timeout=30000")
@@ -45,6 +51,9 @@ def initialize(path):
           app TEXT, space TEXT, kind TEXT NOT NULL, width INTEGER NOT NULL,
           PRIMARY KEY(app,space));
         CREATE TABLE IF NOT EXISTS catalogs (app TEXT PRIMARY KEY, generation INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS catalog_changes (
+          app TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
+          PRIMARY KEY(app,generation));
         CREATE TABLE IF NOT EXISTS policies (
           app TEXT, surface TEXT, revision INTEGER, body TEXT NOT NULL,
           PRIMARY KEY(app,surface,revision));

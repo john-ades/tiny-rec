@@ -109,7 +109,11 @@ def encode(blocks):
 
 
 def legacy_layout(blob, space=LEGACY):
-    count, extra = divmod(len(blob), 384 * 4)
+    return legacy_layout_from_len(len(blob), space)
+
+
+def legacy_layout_from_len(blob_len, space=LEGACY):
+    count, extra = divmod(blob_len, 384 * 4)
     if not count or extra:
         raise ValueError("Invalid legacy vector payload")
     return [(space, "dense", 384, [1] * count)]
@@ -138,29 +142,45 @@ def claim_legacy(db, app, space):
             "INSERT INTO catalogs VALUES (?,1) ON CONFLICT(app) DO UPDATE SET generation=generation+1",
             (app,),
         )
+        # A bulk layout change has no single document ID to replay.
+        db.execute("DELETE FROM catalog_changes WHERE app=?", (app,))
     return updated
 
 
-def decode(blob, layout, *, legacy=LEGACY):
-    groups = {}
+def buffer_rows(blob, layout, *, legacy=LEGACY):
+    """Yield borrowed arrays one space at a time. Callers retaining rows must copy."""
     offset = 0
     for space, kind, width, lengths in (
         json.loads(layout) if layout else legacy_layout(blob, legacy)
     ):
+        if kind == "dense":
+            count = len(lengths) * width
+            data = np.frombuffer(blob, "<f4", count, offset)
+            yield space, kind, data.reshape(len(lengths), width)
+            offset += 4 * count
+            continue
         rows = []
         for n in lengths:
             if kind == "sparse":
                 ids = np.frombuffer(blob, "<i8", n, offset)
                 vals = np.frombuffer(blob, "<f4", n, offset + 8 * n)
                 offset += 12 * n
-                rows.append(dict(zip(ids.tolist(), vals.tolist(), strict=True)))
+                rows.append((ids, vals))
             else:
                 data = np.frombuffer(blob, "<f4", n * width, offset)
-                rows.append(data if kind == "dense" else data.reshape(n, width))
+                rows.append(data.reshape(n, width))
                 offset += 4 * n * width
-        groups[space] = Block(kind, rows)
+        yield space, kind, rows
     if offset != len(blob):
         raise ValueError("Inconsistent stored vector layout")
+
+
+def decode(blob, layout, *, legacy=LEGACY):
+    groups = {}
+    for space, kind, rows in buffer_rows(blob, layout, legacy=legacy):
+        if kind == "sparse":
+            rows = [dict(zip(i.tolist(), v.tolist(), strict=True)) for i, v in rows]
+        groups[space] = Block(kind, list(rows))
     return groups
 
 
@@ -194,9 +214,11 @@ def center(block):
 def similarity(a, b, weights):
     """Weighted cosine over shared, enabled spaces. None means incomparable."""
     total = mass = 0.0
-    for space, v in a.items():
-        if space not in b or weights and space not in weights:
+    for space in a:
+        # A catalog view materializes centers lazily. Skip disabled spaces first.
+        if weights and space not in weights or space not in b:
             continue
+        v = a[space]
         other = b[space]
         weight = weights[space] if weights else 1.0
         if isinstance(v, dict):
@@ -208,12 +230,21 @@ def similarity(a, b, weights):
     return max(-1.0, min(1.0, total / mass)) if mass else None
 
 
-def maxsim(query, document):
+def maxsim(query, document, inv_norms=None):
     result = 0.0
     for start in range(0, len(query), 128):
         q = query[start : start + 128]
         best = np.full(len(q), -np.inf, dtype=np.float32)
         for j in range(0, len(document), 512):
-            best = np.maximum(best, (q @ document[j : j + 512].T).max(axis=1))
+            slab = document[j : j + 512]
+            if inv_norms is not None:
+                slab = slab.astype(np.float32)
+            elif slab.ctypes.data % 16:
+                # Match the SIMD alignment of the same rows after compaction.
+                slab = slab.copy()
+            scores = q @ slab.T
+            if inv_norms is not None:
+                scores *= inv_norms[j : j + 512]
+            best = np.maximum(best, scores.max(axis=1))
         result += float(best.sum(dtype=np.float64))
     return result

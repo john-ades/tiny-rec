@@ -8,7 +8,7 @@ import time
 from contextlib import closing
 from pathlib import Path
 
-from tiny_rec.cli import timestamp
+from tiny_rec.cli import ivf_arg, timestamp
 
 
 def read(path):
@@ -100,6 +100,12 @@ def main(argv=None):
             sub.add_argument("--train-end", type=timestamp)
             sub.add_argument("--margin", type=float)
         elif cmd == "bench":
+            ivf_arg(sub)
+            sub.add_argument(
+                "--fast-load",
+                action="store_true",
+                help="batch local writes and use host groups and a seeded feed",
+            )
             sub.add_argument("--documents", type=int, default=100)
             sub.add_argument("--requests", type=int, default=25)
             sub.add_argument("--limit", type=int, default=10)
@@ -139,6 +145,8 @@ def main(argv=None):
                 terms=args.terms,
                 rows=args.rows,
                 retrieval_mode=args.retrieval_mode,
+                ivf_min_docs=args.ivf_min_docs,
+                fast_load=args.fast_load,
             )
         elif args.command == "adaptive":
             from .adaptive import run as adaptive_run

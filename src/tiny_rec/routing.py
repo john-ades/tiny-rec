@@ -45,6 +45,17 @@ def resolve(db, app, surface, settings, options, refs, docs, spaces):
         return options, "blend"
     # Compare IDs only after authorization. A measured zero is still evidence.
     dense = {s: 1.0 for s, (kind, _) in spaces.items() if kind == "dense"}
+    if hasattr(docs, "present_spaces"):
+        if not refs:
+            return options, "cold"
+        present = docs.present_spaces(dense)
+        if present.isdisjoint(refs):
+            return options, "fallback"
+        if len(dense) != len(spaces):
+            options = replace(
+                options, space_weights={s: 1.0 for s in dense if s in present}
+            )
+        return options, "dense"
     if not any(s in dense and any(s in d["blocks"] for d in docs) for s in refs):
         return options, "fallback" if refs else "cold"
     # All-dense catalogs can use the fast unchanged path.

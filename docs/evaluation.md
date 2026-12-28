@@ -30,7 +30,7 @@ Every `python -m evals` subcommand enforces four reproducibility and safety inva
 | `report` | Yes *(read-only)* | Full snapshot & longitudinal audit of a recorded surface ledger (ranking, diversity, novelty, fatigue, Gini, trajectories, OPE, and A/B trials). |
 | `signals` | Yes *(read-only)* | Out-of-time (`--train-end < --as-of`) VW `signals` / `personal` log-loss, calibration, and leave-one-space-out bootstrap ablation. |
 | `ratings` | MovieLens ZIP | Chronological 60/20/20 global-timestamp evaluation on 100,836 MovieLens ratings (`stars >= 4`) with zero same-second leakage. |
-| `bench` | No *(temp DB)* | In-process HTTP + SQLite latency (`p50`/`p95`/`p99`), throughput, per-operation disk page growth, RSS memory, and package size profiler. |
+| `bench` | No *(temp DB)* | In-process HTTP + SQLite latency (`p50`/`p95`/`p99`), multi-worker concurrency (`--workers`), `--fast-load` large-catalog IVF vs. exact profiler (`10k–1M` docs), disk growth, RSS, and package footprint. |
 | `train-cost` | Yes *(temp backup)* | Measures wall/CPU training time, peak RSS, serialized model byte size, and promotion latency for `logistic` and `vw` on a private DB copy. |
 
 ---
@@ -251,9 +251,18 @@ uv run --locked --group eval python -m evals bench \
   --documents 1000 --requests 40 --dimensions 256 --terms 20 --rows 8 \
   --retrieval-mode exact --output bench-exact.json --plot bench-exact.png
 
-# 3. Off-copy model training & serialization cost
+# 3. Large-scale 250,000-document & multi-worker concurrency benchmark (SphericalIVF cascade vs exact)
+uv run --locked --group eval python -m evals bench \
+  --fast-load --documents 250000 --requests 40 --workers 4 --ivf-min-docs 150000 \
+  --retrieval-mode cascade --output bench-250k-ivf.json
+
+uv run --locked --group eval python -m evals bench \
+  --fast-load --documents 250000 --requests 40 --workers 4 \
+  --retrieval-mode exact --output bench-250k-exact.json
+
+# 4. Off-copy model training & serialization cost
 uv run --locked --group eval python -m evals train-cost \
   --db .tiny-rec/quickstart.sqlite --app demo --surface first-feed --revision 1
 ```
 
-Add `--granite` on a 384-d dense benchmark to include real host-side ONNX text encoding and measure the cached encoder's separate disk and RSS footprint alongside Tiny Rec's lightweight runtime footprint.
+Pass `--fast-load` when benchmarking $10^5\text{--}10^6$ documents so synthetic catalog setup uses batched SQLite writes and explicit host topic clusters rather than hundreds of thousands of sequential single-document HTTP `PUT` calls; inspect `retrieval.scored` in the output JSON to compare how many vectors `SphericalIVF` (`cascade`) evaluated relative to `exact`. Add `--granite` on a 384-d dense benchmark to include real host-side ONNX text encoding and measure the cached encoder's separate disk and RSS footprint alongside Tiny Rec's lightweight runtime footprint.

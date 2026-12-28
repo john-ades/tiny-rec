@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
+from .retrieval import DEFAULT_IVF_MIN_DOCS
 from .store import connect, initialize, loads
 
 
@@ -28,6 +29,21 @@ def db_arg(p):
     p.add_argument("--db", type=Path, default=Path(".tiny-rec/service.sqlite"))
 
 
+def ivf_arg(p):
+    def threshold(value):
+        parsed = int(value)
+        if parsed < 1:
+            raise argparse.ArgumentTypeError("expected a positive document count")
+        return parsed
+
+    p.add_argument(
+        "--ivf-min-docs",
+        type=threshold,
+        default=DEFAULT_IVF_MIN_DOCS,
+        help="minimum single-part dense space size for IVF (default %(default)s)",
+    )
+
+
 def model_args(p):
     db_arg(p)
     p.add_argument("--app", required=True)
@@ -42,6 +58,7 @@ def main(argv=None):
     cmds = cli.add_subparsers(dest="command", required=True)
     server = cmds.add_parser("serve", help="serve the v1 HTTP API")
     db_arg(server)
+    ivf_arg(server)
     server.add_argument(
         "--credentials",
         type=Path,
@@ -49,6 +66,12 @@ def main(argv=None):
     )
     server.add_argument("--host", default="127.0.0.1")
     server.add_argument("--port", type=int, default=8000)
+    server.add_argument(
+        "--vector-dtype",
+        choices=("float16", "float32"),
+        default="float16",
+        help="in-memory dense/multivector matrix precision (default: float16)",
+    )
     migrate = cmds.add_parser(
         "claim-legacy",
         help="assign one verified 384-dimensional space to all unidentified live items in this app",
@@ -160,7 +183,12 @@ def main(argv=None):
             cli.error("supply --credentials FILE or TINY_REC_CREDENTIALS JSON")
         try:
             creds = json.loads(raw)
-            app = create_app(args.db, creds)
+            app = create_app(
+                args.db,
+                creds,
+                vector_dtype=args.vector_dtype,
+                ivf_min_docs=args.ivf_min_docs,
+            )
         except ValueError as exc:
             cli.error(f"invalid credentials configuration: {exc}")
         uvicorn.run(

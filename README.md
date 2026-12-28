@@ -3,13 +3,13 @@
 
   <h1>Tiny Rec</h1>
 
-  <p><strong>Local multi-interest recommendations, hybrid vector retrieval, and closed-loop contextual bandits on SQLite and Vowpal Wabbit.</strong></p>
+  <p><strong>Multi-interest recommendations, hybrid vector retrieval, and closed-loop contextual bandits on SQLite and Vowpal Wabbit—from User #1 on a single node to horizontally sharded multi-tenant fleets.</strong></p>
 
   <p>
     <a href="https://github.com/john-ades/tiny-rec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/john-ades/tiny-rec/ci.yml?branch=main&label=CI" alt="CI Status" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.0.0-b43c1c" alt="Version 1.0.0" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11-116150" alt="Python 3.11" /></a>
-    <a href="Dockerfile"><img src="https://img.shields.io/badge/wheel-208%20KB%20%C2%B7%20CPU--only-222720" alt="208 KB Wheel · CPU-Only" /></a>
+    <a href="Dockerfile"><img src="https://img.shields.io/badge/wheel-114%20KB%20%C2%B7%20CPU--only-222720" alt="114 KB Wheel · CPU-Only" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-blue" alt="0BSD License" /></a>
   </p>
 
@@ -35,11 +35,11 @@ Your application backend owns source content, access control, and embedding enco
 ## Why Tiny Rec
 
 - **Useful From User #1, Reversible Forever**: New surfaces require zero pretraining. Cold feeds use anisotropy-calibrated dense priors that preserve multiple orthogonal hobbies without centroid collapse, repel explicit dislikes without collateral damage, and cleanly reverse state undos and rating edits across revisions.
-- **Hybrid Multi-Space Geometry (`Dense` + `Sparse` + `ColBERT MaxSim`)**: Publish any mix of dense vectors, sparse term weights (TF-IDF, BM25, SPLADE), and variable-length token/patch matrices under versioned `space_id`s. Two-stage `cascade` shortlisting retains exhaustive MaxSim quality at fraction-of-the-cost CPU latency.
+- **Hybrid Multi-Space Geometry (`Dense` + `Sparse` + `ColBERT MaxSim`)**: Publish any mix of dense vectors, sparse term weights (TF-IDF, BM25, SPLADE), and variable-length token/patch matrices under versioned `space_id`s. Columnar `float16` + `<f4` inverse-norm storage, CSR/CSC sparse postings, spherical `IVF-Flat` dense partitions, and two-stage `cascade` shortlisting cut memory by `69%–82%` while preserving exact `float32` ranking quality.
 - **Bounded Two-Timescale User Memory**: Recent active interactions stay at full multi-part resolution while older history compresses into $O(1)$-probed, recency-decayed catalog medoids ($\le 16$ positive references)—keeping returning-reader latency flat regardless of lifetime history length.
 - **Whole-Slate Diversity, Discovery & Exact Propensities**: Sequential Plackett-Luce / plausible-rival $\epsilon$-masked slot selection enforces cluster round-robins, per-interest shortlist quotas, and Maximal Marginal Relevance (MMR) discovery slots while logging exact conditional selection probabilities and hex `support` bitmasks for Off-Policy Evaluation (IPS, SNIPS, Doubly Robust).
 - **Closed-Loop Learning With Causal Guardrails**: When configured with a nonzero objective and attested telemetry coverage, Tiny Rec privately logs post-draw `shadow_signals`, screens multi-pass residual Vowpal Wabbit models (with **Linear-PAL position debiasing**) via paired actor-cluster bootstrap ablations, and runs a **14-day 10% user-randomized canary trial** requiring Sample Ratio Mismatch ($p \ge 0.001$), Welch 95% CI lift, and `38 ms` p95 latency / fill / negative-feedback guardrails before full adoption.
-- **Single-Node Operational Simplicity**: Runs locally on Python 3.11 (macOS, Linux `x86_64`/`aarch64`, Windows `x64`, or via the included [`Dockerfile`](Dockerfile)) backed by a single SQLite `WAL` database (`~2.8 ms` warm p50 at `10,000` docs, `144.8 MB` RSS, `208 KB` wheel).
+- **Single-Node Simplicity, Multi-Core & Horizontal Fleet Scale**: Runs on Python 3.11 (macOS, Linux `x86_64`/`aarch64`, Windows `x64`, or [`Dockerfile`](Dockerfile)) with lock-free WAL snapshot scoring across CPU threads, `< 0.5 ms` incremental Base + Delta catalog updates (`100k` docs in `89.4 MiB` heap / `7.8 ms` p50; `1M` docs in `891 MiB` heap / `20.2 ms` p50), and **shared-nothing horizontal scaling** across isolated `app`/tenant SQLite shards behind standard L7 HTTP routing.
 
 ---
 
@@ -49,8 +49,8 @@ Tiny Rec occupies the architectural gap between **stateless vector databases**, 
 
 | Capability | **Tiny Rec (`1.0`)** | **Qdrant / Milvus / pgvector** | **Gorse** | **NVIDIA Merlin / RecBole** | **Implicit / LightFM** | **Raw Vowpal Wabbit** |
 | --- | --- | --- | --- | --- | --- | --- |
-| **Primary Role** | Stateful single-node personalization & bandit service | Stateless ANN vector database | Distributed CF recommender cluster | Deep / GPU RecSys training & benchmark suites | Batch matrix-factorization Python libraries | Core online ML & contextual bandit library |
-| **Runtime Topology** | **1 process + 1 SQLite WAL file (CPU)** | Server / cluster (Rust / Go / C++ / PG) | Master + Worker + Server + Redis + SQL | Python + PyTorch / TensorFlow + GPU | In-process Python batch fit | C++ / Python CLI & library |
+| **Primary Role** | Stateful personalization, retrieval & bandit service | Stateless ANN vector database | Distributed CF recommender cluster | Deep / GPU RecSys training & benchmark suites | Batch matrix-factorization Python libraries | Core online ML & contextual bandit library |
+| **Runtime Topology** | **1 process + 1 SQLite WAL / shard (multi-core CPU; shared-nothing L7 fleet)** | Server / cluster (Rust / Go / C++ / PG) | Master + Worker + Server + Redis + SQL | Python + PyTorch / TensorFlow + GPU | In-process Python batch fit | C++ / Python CLI & library |
 | **First-User Cold Start (0 History)** | **Native** (seeds, query vectors, calibrated priors) | Query vector search only | Fallback to popular / latest / item tags | Requires historical training corpus | Cold without side features / refit | Requires pre-trained weights or exploration |
 | **Dense + Sparse + ColBERT MaxSim** | **All three + 2-stage cascade** | Yes (Qdrant / Milvus); Dense only (`pgvector`) | Single dense / tag metadata | Custom neural towers | Sparse interaction matrices | Flat / quadratic feature namespaces |
 | **Signed Multi-Interest & Exact `Undo`** | **Built-in** (cone-calibrated + monotonic state keys) | App must build external state | Positive/read feedback; batch rebuilds | Offline dataset retraining | Positive/implicit matrices; batch refit | App must manage state & feature replay |
@@ -58,11 +58,11 @@ Tiny Rec occupies the architectural gap between **stateless vector databases**, 
 | **Exact Ordered-Slate OPE Propensities** | **Logged per slot** + IPS / SNIPS / DR | No | No | Offline metrics only | Offline metrics only | Logs single/CCB draw; no storage ledger |
 | **Online Bandits & Position Debiasing** | **VW `ccb` + `signals` + Linear-PAL** | No | Offline CF / factorization machines | Deep LTR / offline models | No | **Core engine** (used inside Tiny Rec) |
 | **Built-in ITT A/B Trial & SRM Engine** | **14-day canary + Welch CI + p95 guards** | No | Basic online metrics dashboard | External experimentation platform | No | External experimentation platform |
-| **Target Catalog Sweet Spot** | **$10^2\text{--}10^5$ active items / app** | $10^4\text{--}10^9+$ vectors | $10^4\text{--}10^7$ items | $10^5\text{--}10^9$ interactions | $10^3\text{--}10^7$ items | Arbitrary stream volume |
+| **Target Catalog Sweet Spot** | **$10^2\text{--}10^6$ active items / shard** *(linear across tenant shards)* | $10^4\text{--}10^9+$ vectors | $10^4\text{--}10^7$ items | $10^5\text{--}10^9$ interactions | $10^3\text{--}10^7$ items | Arbitrary stream volume |
 
 > **When should you choose Tiny Rec?**
 >
-> Choose **Tiny Rec** when you have up to ~$10^5$ live items per tenant, already compute embeddings (or lexical/tag features) in your backend, enforce per-request visibility/allowlists, and want instant multi-interest personalization, reversible user controls, and statistically rigorous bandit learning without running Redis, Kafka, or GPU servers. Reach for **Qdrant/Milvus** when you need sharded ANN search across $10^7\text{--}10^9$ vectors, or **Gorse / Merlin** when training end-to-end collaborative embeddings across millions of users.
+> Choose **Tiny Rec** when you have up to ~$10^6$ live items per tenant or shard (or many tenants sharded horizontally across stateless L7-routed nodes), already compute embeddings or lexical/tag features in your backend, enforce per-request visibility/allowlists, and want instant multi-interest personalization, reversible user controls, and statistically rigorous bandit learning without running Redis, Kafka, or GPU servers. For single global catalogs of $10^7\text{--}10^9$ vectors, use **Qdrant/Milvus** (either standalone or upstream to pass an `allowlist` shortlist into Tiny Rec), or **Gorse / Merlin** when training end-to-end collaborative embeddings across millions of users.
 
 ---
 
@@ -202,9 +202,11 @@ Tiny Rec is engineered as a **reproducible, publication-grade baseline** for sma
 | **3-Space Hybrid Cascade & Bandits** (`evals/hybrid`, 208 docs) | Two-stage `cascade` top-5 recall / CCB `fixture_vw` $\text{NDCG}@5$ | **`100.0%` (`40/40`)** exact recall (`0.9789` NDCG) / **`0.9015`** (`+0.0695` via plausible masks) |
 | **Position-Biased Ranking** (4-slot steep decay `[0.92..0.12]`) | Counterfactual Slot-0 Brier error with Linear-PAL `\|b` | **`0.0775`** (**`-43.0%`** error vs. 1-pass un-debiased `0.1358`) |
 | **Chronological MovieLens** (`100,836` ratings, 80/20 global cut) | Out-of-time test Log Loss / Brier / PR-AUC (`signals` vs. `prior`) | **`0.5657`** vs. `0.5721` log loss · **`0.1920`** Brier · **`0.7437`** PR-AUC (`74/116` actors improved) |
-| **10,000-Document Scale** (`evals/bench`, 384-d HTTP + SQLite WAL) | Warm `recommend` / `returning` / `events` latency (1 CPU worker) | **`2.83 ms` p50 (`3.32 ms` p95, `345 req/s`)** · `4.26 ms` returning · `1.06 ms` events (`903 ops/s`) |
-| **1,000-Document 3-Space Learned Rerank** (`dense+sparse+MaxSim`) | Internal engine p50 / p95 (`~92` merged candidates) | **`4.49 ms` p50 / `4.69 ms` p95** (well inside `38.0 ms` adaptive trial guardrail) |
-| **Memory, Storage & Packaging Footprint** | 10k-doc Peak RSS / SQLite bytes per doc / Python wheel size | **`144.8 MB` RSS** (`~7.9 KB/doc`) · **`2,121 B/doc`** on disk · **`208.1 KB`** wheel |
+| **10,000-Document Scale** (`evals/bench`, 384-d HTTP + SQLite WAL) | Warm `recommend` / `returning` / `events` latency | **`2.43–2.83 ms` p50 (`3.32 ms` p95, `345+ req/s`)** · `85.6 MB` RSS · `0.4 ms` 1-doc write refresh |
+| **100,000-Document Exact Scale** (384-d `float16` + `<f4` `inv_norm`) | Exhaustive `recommend` (1-seed / 16-ref / 1-hide) & catalog heap | **`7.79 ms` / `18.19 ms` / `12.53 ms` p50** (`131 req/s`) · **`89.4 MiB` heap** (`175.8 MB` RSS, `0.2 ms` refresh) |
+| **250k–1M Spherical `IVF-Flat` Scale** (384-d `cascade`, `<1.5%` index RAM) | `250k` (16-ref + 1-hide) / `1,000,000` (1-seed) p50 & catalog heap | **`22.02 ms` p50 (`223.0 MiB` heap)** at `250k` · **`20.16 ms` p50 (`891.1 MiB` heap)** at `1M` |
+| **3-Space Hybrid Memory & Rerank** (`dense+sparse+MaxSim`) | `25k` 3-space `cascade` p50 & heap / `1k` learned VW rerank p95 | **`15.22 ms` p50 (`63.5 MiB` heap, `-81.5%` RAM)** · `1k` learned rerank **`4.49 ms` p50 / `4.69 ms` p95** |
+| **Storage, Delta Ledgers & Packaging** | Per-doc RAM & disk / 1-hide delta inventory / wheel size | **`~0.96 KB/doc` RAM · `2,138 B/doc` disk** · **`101 B` hide-delta** (vs. `504 KB`) · **`114 KB`** wheel |
 
 ### Reproduce Offline Gates & Benchmarks Locally
 
@@ -216,27 +218,28 @@ uv run --locked --group eval python -m evals cases    --gates evals/gates.json  
 uv run --locked --group eval python -m evals hybrid   --gates evals/hybrid-gates.json   --output /tmp/hybrid.json   --plot /tmp/hybrid.png
 uv run --locked --group eval python -m evals adaptive --gates evals/adaptive-gates.json --output /tmp/adaptive.json --plot /tmp/adaptive.png
 
-# Throughput, latency percentiles, RSS & SQLite storage benchmark
+# Throughput, latency percentiles, RSS & SQLite storage benchmarks (10k HTTP & 250k IVF fast-load)
 uv run --locked --group eval python -m evals bench --documents 10000 --requests 50 --limit 10 --output /tmp/bench-10k.json --plot /tmp/bench-10k.png
+uv run --locked --group eval python -m evals bench --fast-load --documents 250000 --requests 20 --workers 4 --ivf-min-docs 150000 --output /tmp/bench-250k.json
 ```
 
 ---
 
 ## Documentation
 
-- **[Documentation Overview (`docs/README.md`)](docs/README.md)** — Guided tour, core design invariants, and lifecycle diagrams.
-- **[System Architecture & Internals (`docs/architecture.md`)](docs/architecture.md)** — Module breakdown, 23-table SQLite schema, binary `<f4` vector codec, generation caching, concurrency, and embedded Python `Engine` API.
+- **[Documentation Overview (`docs/README.md`)](docs/README.md)** — Guided tour, core design invariants, horizontal scaling model, and lifecycle diagrams.
+- **[System Architecture & Internals (`docs/architecture.md`)](docs/architecture.md)** — Module breakdown, 24-table SQLite schema, columnar `float16 + inv_norm` & CSR/CSC storage, Base + Delta catalogs, spherical IVF-Flat, lock-free multi-core concurrency, and horizontal sharding topologies.
 - **[HTTP & Python API Reference (`docs/api.md`)](docs/api.md)** — Bearer scopes, `/v1/*` request/response schemas, vector space contracts, action state machines, error codes, and diversity settings.
-- **[Operations & CLI Playbook (`docs/operations.md`)](docs/operations.md)** — Bare-metal & Docker deployment, all 12 `tiny-rec` CLI commands, coverage attestation, adaptive trial monitoring, `prune --compact-audits`, backups, and `0.1 → 1.0` migration.
-- **[Evaluation & Causal Testing Guide (`docs/evaluation.md`)](docs/evaluation.md)** — All 8 `python -m evals` commands, exhaustive judgments, preference-shift trajectories, ordered-slate OPE (IPS/SNIPS/DR), and Intention-to-Treat A/B experiments.
-- **[Research Foundation & Whitepaper (`docs/research.md`)](docs/research.md)** — Mathematical derivations, literature review (32 references), staged ablations, negative results, and future multi-clock roadmap.
+- **[Operations & CLI Playbook (`docs/operations.md`)](docs/operations.md)** — Bare-metal, Docker & horizontally sharded L7 fleet deployment, `--vector-dtype` & `--ivf-min-docs` tuning, all 12 `tiny-rec` CLI commands, coverage attestation, adaptive trials, `prune --compact-audits`, backups, and `0.1 → 1.0` migration.
+- **[Evaluation & Causal Testing Guide (`docs/evaluation.md`)](docs/evaluation.md)** — All 8 `python -m evals` commands, exhaustive judgments, preference-shift trajectories, ordered-slate OPE (IPS/SNIPS/DR), Intention-to-Treat A/B experiments, and `--fast-load` large-catalog benchmarking.
+- **[Research Foundation & Whitepaper (`docs/research.md`)](docs/research.md)** — Mathematical derivations, calibrated half-precision & sub-linear IVF systems architecture, literature review (32 references), staged ablations, `10k–1M` scaling benchmarks, negative results, and multi-clock roadmap.
 - **[Interactive Simulations (`simulations/README.md`)](simulations/README.md)** — Dataset attributions, feature construction, and live display-window training across 10+2 local apps.
 
 ---
 
 ## Development
 
-Run the full CI verification pipeline locally (151 tests, Ruff lint, `ty` typecheck, offline examples, and isolated wheel build):
+Run the full CI verification pipeline locally (272 tests, Ruff lint, `ty` typecheck, offline examples, and isolated wheel build):
 
 ```sh
 uv run --locked --group eval pytest -q

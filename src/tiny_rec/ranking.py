@@ -2,20 +2,22 @@
 
 from __future__ import annotations
 
-import atexit
 import hashlib
 import json
 import math
 import tempfile
 import threading
-from collections import Counter
-from functools import lru_cache
-from itertools import islice
+import weakref
+from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from itertools import chain, islice
 from pathlib import Path
 
 import numpy as np
 
 from . import feed, retrieval, signals, vectors
+from .retrieval import _top_k_stable
 
 PRIOR_VERSION = "hybrid-v1"
 FEATURE_VERSION = 2
@@ -24,7 +26,7 @@ MAX_CANDIDATES = 64
 VW_ARGS = (
     f"--ccb_explore_adf --epsilon {EPSILON} --quiet --random_seed 17 -b 16 -q sm -q sr"
 )
-_workspace_lock = threading.RLock()
+_tls = threading.local()
 
 
 def _stable_seed(value):
@@ -70,6 +72,415 @@ def _metadata_features(metadata):
     return sorted(set(result))[:24]
 
 
+def _priority_top(order, scores, known, count):
+    """Take a stable score prefix with optional unseen-first priority."""
+    if known is None:
+        return _top_k_stable(order, scores[order], count)
+    mask = known[order]
+    unseen = order[~mask]
+    first = _top_k_stable(unseen, scores[unseen], count)
+    if len(first) == count:
+        return first
+    seen = order[mask]
+    return np.concatenate(
+        (first, _top_k_stable(seen, scores[seen], count - len(first)))
+    )
+
+
+def _group_codes(documents, groups, order):
+    if isinstance(groups, feed.InventoryGroups) and groups.aligned(documents):
+        return groups.codes_for(order), groups.code_count
+    # Standalone callers can supply arbitrary labels independent of metadata.
+    vocab = {}
+    codes = np.fromiter(
+        (vocab.setdefault(groups[d["id"]], len(vocab)) for d in documents),
+        np.int32,
+        len(documents),
+    )
+    return codes[order], len(vocab)
+
+
+def _leaders(documents, groups, reserved, window, order, scores, known, limit):
+    # Most requests find all their groups in this bounded prefix.
+    first = {}
+    for i in chain(reserved, window):
+        first.setdefault(groups[documents[i]["id"]], i)
+        if len(first) == limit:
+            break
+    if isinstance(groups, feed.InventoryGroups) and len(first) == groups.cluster_count:
+        return list(first.values())
+    if len(first) < limit and len(window) < len(order):
+        labels, count = _group_codes(documents, groups, order)
+        if len(first) < count:
+            eligible = np.ones(len(order), dtype=bool)
+            if known is not None:
+                seen = known[order]
+                has_unseen = np.zeros(count, dtype=bool)
+                has_unseen[labels[~seen]] = True
+                eligible &= ~(seen & has_unseen[labels])
+            values = scores[order]
+            best = np.full(count, -np.inf)
+            np.maximum.at(best, labels[eligible], values[eligible])
+            tied = np.flatnonzero(eligible & (values == best[labels]))
+            # Preserve permutation order among equal-scoring group winners.
+            winners = np.full(count, len(order))
+            np.minimum.at(winners, labels[tied], tied)
+            chosen = order[tied[winners[labels[tied]] == tied]]
+            for i in _priority_top(chosen, scores, known, limit):
+                first.setdefault(groups[documents[i]["id"]], i)
+                if len(first) == limit:
+                    break
+    return list(first.values())
+
+
+def _scalar_reservations(documents, selection, order, limit):
+    """Reference path for standalone documents and non-dense interest vectors."""
+    options = selection.options
+    reserved = []
+    if len(selection.interests) > 1:
+        for group, (_, vector) in selection.interests.items():
+            best, best_score = None, 0.0
+            for i in order:
+                doc = documents[i]
+                if selection.groups[doc["id"]] == group:
+                    best = i
+                    break
+                sim = vectors.similarity(doc["center"], vector, options.space_weights)
+                if sim is not None and sim >= options.interest_similarity:
+                    best = i
+                    break
+                if sim is not None and sim > best_score:
+                    best, best_score = i, sim
+            if best is not None:
+                reserved.append(best)
+
+    def novel():
+        for i in order:
+            doc = documents[i]
+            if not selection.known(doc["id"]):
+                matches, value = feed.interest_match(doc, selection)
+                if not matches and value is not None:
+                    yield i
+
+    return reserved + list(islice(novel(), selection.discovery_count(limit)))
+
+
+def _interest_spaces(documents, selection, interests):
+    """Group interest columns by enabled space, retaining center iteration order."""
+    indexes = documents._segment.indexes
+    weights = selection.options.space_weights
+    queries = []
+    for name in sorted(indexes):
+        if weights and name not in weights:
+            continue
+        cols, centers = [], []
+        for j, (_, center) in enumerate(interests):
+            if name in center:
+                if (
+                    indexes[name].kind != "dense"
+                    or np.asarray(center[name]).dtype != np.float32
+                ):
+                    # Stacking mixed dtypes promotes every dot product. Preserve
+                    # the caller's precision in the scalar path instead.
+                    return None
+                cols.append(j)
+                centers.append(center[name])
+        if cols:
+            queries.append(
+                (
+                    indexes[name],
+                    np.array(cols),
+                    np.stack(centers),
+                    weights[name] if weights else 1.0,
+                )
+            )
+    return queries
+
+
+def _center_groups(index, rows):
+    if isinstance(index, retrieval.CompositeSpaceIndex):
+        yield from index.groups(rows)
+    elif index.doc_to_pos is None:
+        yield index, np.arange(len(rows)), rows
+    else:
+        pos = index.doc_to_pos[rows]
+        out = np.flatnonzero(pos >= 0)
+        if len(out):
+            yield index, out, pos[out]
+
+
+def _affinities(documents, indices, queries, count):
+    """Weighted center cosine for a bounded tile. NaN denotes no shared space."""
+    rows = documents._rows[indices]
+    total = np.zeros((len(rows), count))
+    mass = np.zeros_like(total)
+    for index, cols, queries_by_space, weight in queries:
+        for physical, out, pos in _center_groups(index, rows):
+            centers = physical.centers[pos]
+            if physical.center_inv_norms is not None:
+                centers = centers.astype(np.float32)
+                centers *= physical.center_inv_norms[pos, None]
+            # Pairwise dot kernels preserve the scalar vector @ vector rounding
+            # at the match threshold and for ties in the fallback maximum.
+            sims = (centers[:, None, None, :] @ queries_by_space[None, :, :, None])[
+                :, :, 0, 0
+            ]
+            if (
+                len(queries) == 1
+                and len(cols) == count
+                and len(out) == len(rows)
+                and weight == 1
+            ):
+                # Compare in double precision like float(v @ w) even if the
+                # caller supplies a cutoff between two adjacent float32s.
+                return np.clip(sims.astype(np.float64), -1, 1)
+            keys = np.ix_(out, cols)
+            total[keys] += weight * sims.astype(np.float64, copy=False)
+            mass[keys] += weight
+    total[mass == 0] = np.nan
+    np.divide(total, mass, out=total, where=mass > 0)
+    return np.clip(total, -1, 1, out=total)
+
+
+def _possible_reps(documents, order, query, threshold):
+    """Screen ungrouped interests, then compare contenders with scalar rounding."""
+    index, _, centers, _ = query
+    count, width = centers.shape
+    if (
+        len(order) != len(documents)
+        or count > 32
+        or width > 65536
+        or not np.all(np.linalg.norm(centers, axis=1) <= 2)
+    ):
+        return order
+    # For normalized rows the absolute float32 dot error is bounded by
+    # gamma(width) * ||x|| * ||y||. Allow for both reduction orders and
+    # scaling the quantized row before vs after the dot. Keep every possible
+    # threshold hit and every possible tie with each tile's maximum.
+    error = 8 * width * np.finfo(np.float32).eps
+    keep = np.zeros(len(documents), dtype=bool)
+    for start in range(0, len(documents), retrieval.TILE):
+        rows = documents._rows[start : start + retrieval.TILE]
+        groups = tuple(_center_groups(index, rows))
+        if sum(len(pos) for _, _, pos in groups) != len(rows):
+            return order
+        approx = retrieval._dense_scores(groups, centers.T, centers=True)
+        cutoff = np.minimum(approx.max(axis=0), min(1, threshold)) - 2 * error
+        keep[start : start + len(rows)] = (approx >= cutoff).any(axis=1)
+    return order[keep[order]]
+
+
+def _ivf_contenders(order, groups, targets, queries, threshold, screen):
+    """Keep every possible group or cosine hit for unresolved interests.
+
+    In a single-part space the retrieval vectors are the centers. Their
+    scores bound both threshold hits and nearest fallback ties. Evaluate
+    the survivors with the ordinary scalar-equivalent kernel.
+    """
+    if screen is None or len(queries) != 1:
+        return order
+    index, cols, centers, _ = queries[0]
+    if not isinstance(index, retrieval.DenseIndex) or index.starts is not None:
+        return order
+    signal, refs = screen
+    if len(cols) != len(targets) or len(order) != len(signal.indices):
+        return order
+    positive = [v for v, w in refs if w > 0]
+    columns = {
+        v.tobytes(): i
+        for i, v in enumerate(positive)
+        if isinstance(v, np.ndarray) and v.dtype == np.float32
+    }
+    if any(v.tobytes() not in columns for v in centers):
+        return order
+
+    labels = groups.codes_for(order)
+    wanted = np.zeros(groups.code_count, dtype=bool)
+    wanted[targets[targets >= 0]] = True
+    hits = wanted[labels]
+    # Allow both float32 reduction orders and the post-dot inverse norm.
+    error = 8 * centers.shape[1] * np.finfo(np.float32).eps
+    possible = np.zeros(len(signal.skipped), dtype=bool)
+    if signal.probe_units is not None:
+        slots, units = signal.probe_units
+        for center in centers:
+            values = units[:, columns[center.tobytes()]]
+            cutoff = min(threshold, float(values.max())) - 2 * error
+            possible[slots[values >= cutoff]] = True
+    else:
+        # With only row maxima available we need a guaranteed label hit
+        # for every interest to rule out below-threshold fallback winners.
+        if np.any(targets < 0) or len(np.unique(labels[hits])) != wanted.sum():
+            return order
+        possible[signal.indices] = signal.raw >= threshold - error
+    return order[hits | possible[order]]
+
+
+def _dense_reservations(
+    documents, selection, order, scores, known, window, limit, queries, screen=None
+):
+    count = len(selection.interests)
+    discovery = selection.discovery_count(limit)
+    groups = selection.groups
+    threshold = selection.options.interest_similarity
+    aligned = isinstance(groups, feed.InventoryGroups) and groups.aligned(documents)
+    if aligned:
+        targets = np.array([groups.vocab.get(g, -1) for g in selection.interests])
+    else:
+        targets = np.array(list(selection.interests), dtype=object)
+
+    def evaluate(indices):
+        if aligned:
+            labels = groups.codes_for(indices)
+        else:
+            labels = np.array(
+                [groups[documents[i]["id"]] for i in indices], dtype=object
+            )
+        sims = _affinities(documents, indices, queries, len(targets))
+        return sims, (sims >= threshold) | (labels[:, None] == targets)
+
+    def novel(indices, sims, hits):
+        return ~hits.any(axis=1) & ~np.isnan(sims).all(axis=1) & ~known[indices]
+
+    # Bound the center gathers and pairwise results even for wide profiles
+    # and requests whose diversity window spans thousands of candidates.
+    width = max((v.shape[1] for _, _, v, _ in queries), default=1)
+    tile_size = min(retrieval.TILE, max(1, (12 << 20) // (6 * width + 32 * count)))
+    window = window[:tile_size]
+    # A hit in the score prefix wins globally. Only unresolved interests and
+    # unfilled discovery slots require a full scan.
+    sims, hits = evaluate(window)
+    reps = {}
+    if count > 1:
+        for col in np.flatnonzero(hits.any(axis=0)):
+            reps[col] = window[hits[:, col].argmax()]
+    found = window[novel(window, sims, hits)][:discovery]
+    missing = [j for j in range(count) if j not in reps] if count > 1 else []
+    if screen is not None and aligned and len(found) < discovery:
+        # Discovery excludes known items and every matching label. Check the
+        # best remaining rows first, preserving score and permutation order.
+        familiar = np.zeros(groups.code_count, dtype=bool)
+        familiar[targets[targets >= 0]] = True
+        other = order[~(familiar[groups.codes_for(order)] | known[order])]
+        probe = _top_k_stable(other, scores[other], max(discovery, 64))
+        if len(probe):
+            sims, hits = evaluate(probe)
+            found = probe[novel(probe, sims, hits)][:discovery]
+    if missing or len(found) < discovery:
+        winners = {}
+        novel_mask = (
+            np.zeros(len(documents), dtype=bool) if len(found) < discovery else None
+        )
+        if novel_mask is None and len(missing) < count:
+            interests = list(selection.interests.values())
+            queries = _interest_spaces(
+                documents, selection, [interests[j] for j in missing]
+            )
+            targets = targets[missing]
+        if novel_mask is None and aligned:
+            order = _ivf_contenders(order, groups, targets, queries, threshold, screen)
+        if (
+            novel_mask is None
+            and aligned
+            and np.all(targets < 0)
+            and len(queries) == 1
+            and len(queries[0][1]) == len(targets)
+        ):
+            order = _possible_reps(documents, order, queries[0], threshold)
+        columns = (
+            list(enumerate(missing))
+            if novel_mask is None
+            else [(j, j) for j in missing]
+        )
+        prefer = selection.options.prefer_unseen
+        for start in range(0, len(order), tile_size):
+            tile = order[start : start + tile_size]
+            sims, hits = evaluate(tile)
+            if novel_mask is not None:
+                novel_mask[tile] = novel(tile, sims, hits)
+            for col, j in columns:
+                matches = hits[:, col]
+                if matches.any():
+                    affinity = np.inf
+                else:
+                    affinity = np.fmax.reduce(sims[:, col])
+                    if not affinity > 0:
+                        continue
+                    matches = sims[:, col] == affinity
+                candidates = tile[matches]
+                if prefer and not known[candidates].all():
+                    candidates = candidates[~known[candidates]]
+                i = candidates[scores[candidates].argmax()]
+                key = (affinity, not (prefer and known[i]), scores[i])
+                if j not in winners or key > winners[j]:
+                    winners[j], reps[j] = key, i
+        if novel_mask is not None:
+            choices = order[novel_mask[order]]
+            found = _top_k_stable(choices, scores[choices], discovery)
+    return [reps[j] for j in sorted(reps)] + list(found)
+
+
+def _shortlist(documents, order, scores, selection, limit, budget, *, screen=None):
+    options = selection.options
+    if selection.control or len(order) <= budget:
+        return order[np.argsort(-scores[order], kind="stable")[:budget]]
+    known_ids = selection.seeds | selection.interacted | selection.seen.keys()
+    known = np.zeros(len(documents), dtype=bool)
+    columnar = hasattr(documents, "positions")
+    if known_ids:
+        if columnar:
+            known[documents.positions(known_ids)] = True
+        else:
+            known[:] = [d["id"] in known_ids for d in documents]
+    preferred = known if options.prefer_unseen and known_ids else None
+    small = len(order) <= max(256, budget * 4)
+    reserve = len(selection.interests) > 1 or selection.discovery_count(limit)
+    queries = (
+        _interest_spaces(documents, selection, selection.interests.values())
+        if reserve and columnar and not small
+        else None
+    )
+    if small or (reserve and queries is None):
+        window = _priority_top(order, scores, preferred, len(order))
+        reserved = (
+            _scalar_reservations(documents, selection, window, limit) if reserve else []
+        )
+    else:
+        # More active groups need a wider prefix to find all representatives.
+        size = max(4 * budget, 16 * limit) if options.diverse or reserve else budget
+        if reserve:
+            size = max(size, min(1024, 64 * len(selection.interests)))
+        window = _priority_top(order, scores, preferred, size)
+        reserved = (
+            _dense_reservations(
+                documents,
+                selection,
+                order,
+                scores,
+                known,
+                window,
+                limit,
+                queries,
+                screen,
+            )
+            if reserve
+            else []
+        )
+    if options.diverse:
+        leaders = _leaders(
+            documents,
+            selection.groups,
+            reserved,
+            window,
+            order,
+            scores,
+            preferred,
+            limit,
+        )
+        reserved = leaders + reserved
+    return list(dict.fromkeys(chain(reserved, window[:budget])))[:budget]
+
+
 def _pool(
     documents,
     interests,
@@ -82,98 +493,93 @@ def _pool(
     stats,
     adaptive_refs=None,
     scorer=None,
+    *,
+    past=(),
 ):
     """Score authorized documents, then keep a bounded, fillable shortlist."""
     options, control = selection.options, selection.control
     if not documents or control == "no_feed":
         return [], []
     adjust = np.zeros(len(documents))
-    if matches:
+    if matches and hasattr(documents, "tag_positions"):
+        for key, rule in matches.items():
+            label = context.get(key)
+            if isinstance(label, str):
+                adjust[documents.tag_positions(rule["document_field"], label)] += rule[
+                    "boost"
+                ]
+    elif matches:
         adjust += [_context_score(d["metadata"], context, matches) for d in documents]
     budget = min(len(documents), max(MAX_CANDIDATES, limit))
-    order = rng.permutation(len(documents))
     if not control and options.prefer_unseen and selection.seen:
-        for i, d in enumerate(documents):
-            seen = selection.seen.get(d["id"])
-            if seen and selection.now - seen[1] <= options.recent_seconds:
-                adjust[i] -= 0.35
-
-    def novel_item(i):
-        if selection.known(documents[i]["id"]):
-            return False
-        matched, best = feed.interest_match(documents[i], selection)
-        return not matched and best is not None
+        if hasattr(documents, "positions"):
+            recent = (
+                doc
+                for doc, (_, last) in selection.seen.items()
+                if selection.now - last <= options.recent_seconds
+            )
+            adjust[documents.positions(recent)] -= 0.35
+        else:
+            for i, d in enumerate(documents):
+                seen = selection.seen.get(d["id"])
+                if seen and selection.now - seen[1] <= options.recent_seconds:
+                    adjust[i] -= 0.35
 
     def shortlist(order, scores):
-        order = order[np.argsort(-scores[order], kind="stable")]
-        if not control and len(order) > budget:
-            # Reserve one representative per group before repeats can crowd
-            # out a rare topic. Ties inherit the request's random order.
-            if options.prefer_unseen and (
-                selection.seen or selection.interacted or selection.seeds
-            ):
-                order = sorted(order, key=lambda i: selection.known(documents[i]["id"]))
-            # Reserve at least one top candidate per active positive interest
-            # before a single dense cluster family crowds out secondary hobbies.
-            interest_reps = []
-            if len(selection.interests) > 1:
-                for g, (_, vec) in selection.interests.items():
-                    hit = next(
-                        (
-                            i
-                            for i in order
-                            if selection.groups[documents[i]["id"]] == g
-                            or (
-                                (
-                                    s := vectors.similarity(
-                                        documents[i]["center"],
-                                        vec,
-                                        options.space_weights,
-                                    )
-                                )
-                                is not None
-                                and s >= options.interest_similarity
-                            )
-                        ),
-                        None,
-                    )
-                    if hit is None:
-                        best_i, best_s = None, 0.0
-                        for i in order:
-                            s = vectors.similarity(
-                                documents[i]["center"], vec, options.space_weights
-                            )
-                            if s is not None and s > best_s:
-                                best_i, best_s = i, s
-                        hit = best_i
-                    if hit is not None:
-                        interest_reps.append(hit)
-            # Keep the highest-ranked new alternatives before taking one
-            # representative per group. Either preference can run out.
-            novel = (i for i in order if novel_item(i))
-            reserved = interest_reps + list(islice(novel, selection.discovery_count(limit)))
-            if options.diverse:
-                leaders = {}
-                for i in [*reserved, *order]:
-                    leaders.setdefault(selection.groups[documents[i]["id"]], i)
-                    if len(leaders) == limit:
-                        break
-                reserved = list(leaders.values()) + reserved
-            order = list(dict.fromkeys([*reserved, *order]))
-        return order[:budget]
+        return _shortlist(documents, order, scores, selection, limit, budget)
 
     predictions = {}
     if control in ("popular", "recent", "random"):
+        order = rng.permutation(len(documents))
         if control != "random":
             field = "popularity" if control == "popular" else "published"
             order = sorted(order, key=lambda i: -(documents[i].get(field) or 0))
         indices = order[:budget]
         scores, signals = adjust, {}
     else:
-        scores, candidates, signals = retrieval.rank_scores(
-            documents, interests, indexes, options, budget, order, adjust, shortlist
+        # An adaptive model can independently introduce candidates from
+        # extra spaces. Compute dense priors for that whole comparison set.
+        retrieval_options = options
+        if adaptive_refs and adaptive_refs.keys() - interests.keys():
+            from dataclasses import replace
+
+            retrieval_options = replace(options, retrieval_mode="exact")
+
+        def retrieve(order):
+            return retrieval.rank_scores(
+                documents,
+                interests,
+                indexes,
+                retrieval_options,
+                budget,
+                order,
+                adjust,
+                shortlist,
+            )
+
+        if (
+            retrieval_options.retrieval_mode == "cascade"
+            and len(documents) >= 100_000
+            and indexes
+            and any(getattr(indexes.get(s), "ivf", None) is not None for s in interests)
+        ):
+            # The permutation is only needed for shortlisting. Generate the
+            # same RNG stream while the worker reads and scores dense lists.
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                pending = executor.submit(rng.permutation, len(documents))
+                scores, candidates, signals = retrieve(pending)
+                order = pending.result()
+        else:
+            order = rng.permutation(len(documents))
+            scores, candidates, signals = retrieve(order)
+        screen = None
+        if len(signals) == 1:
+            space, signal = next(iter(signals.items()))
+            if signal.skipped is not None:
+                screen = signal, interests[space]
+        indices = _shortlist(
+            documents, candidates, scores, selection, limit, budget, screen=screen
         )
-        indices = shortlist(candidates, scores)
         stats["rerank_pool"] = len(candidates)
         if scorer is not None:
             original = set(indices)
@@ -220,6 +626,14 @@ def _pool(
         }
         for i, d in zip(indices, docs, strict=True)
     ]
+    # Reuse the scalar-equivalent pairwise kernel for dense IVF evidence.
+    affinities = None
+    count = len(selection.interests)
+    if 3 <= count <= 32 and any(s.skipped is not None for s in signals.values()):
+        queries = _interest_spaces(documents, selection, selection.interests.values())
+        if queries and len(queries) == 1:
+            affinities = _affinities(documents, np.asarray(indices), queries, count)
+    feed.annotate(pool, docs, selection, past, affinities=affinities)
     return pool, docs
 
 
@@ -278,7 +692,6 @@ def _save(workspace):
         return path.read_bytes()
 
 
-@lru_cache(maxsize=4)
 def _serving_workspace(model: bytes):
     from vowpalwabbit import Workspace
 
@@ -288,8 +701,29 @@ def _serving_workspace(model: bytes):
         return Workspace(arg_list=["--quiet", "-i", str(path)])
 
 
-# Drop cached VW objects before Python tears down the native extension.
-atexit.register(_serving_workspace.cache_clear)
+def _finish_workspace(ws):
+    with suppress(Exception):
+        ws.finish()
+
+
+def _get_thread_workspace(model: bytes):
+    """VW mutates example buffers during prediction. Each worker owns its models."""
+    cache = getattr(_tls, "vw_cache", None)
+    if cache is None:
+        cache = _tls.vw_cache = OrderedDict()
+    entry = cache.get(model)
+    if entry is not None:
+        cache.move_to_end(model)
+        return entry[0]
+
+    ws = _serving_workspace(model)
+    # The thread releases its cache when it exits. weakref.finalize also runs
+    # at interpreter exit for surviving workers, before native module teardown.
+    cache[model] = ws, weakref.finalize(cache, _finish_workspace, ws)
+    if len(cache) > 2:
+        _, (_, finish) = cache.popitem(last=False)
+        finish()
+    return ws
 
 
 def rank(
@@ -354,10 +788,9 @@ def rank(
             or actor is None
         ):
             raise ValueError("Invalid VW signal model")
-        with _workspace_lock:
-            return signals.score_pool(
-                _serving_workspace(model), signal_model, actor, shared, cards
-            )
+        return signals.score_pool(
+            _get_thread_workspace(model), signal_model, actor, shared, cards
+        )
 
     pool, shortlist = _pool(
         documents,
@@ -371,8 +804,8 @@ def rank(
         stats,
         adaptive_refs,
         predict if adaptive_refs is not None else None,
+        past=past,
     )
-    feed.annotate(pool, shortlist, decision, past)
     audit = {
         "feature_version": feature_version,
         "retrieval": stats,
@@ -386,6 +819,7 @@ def rank(
     if not pool or limit <= 0:
         return items, audit
     scores = None
+    workspace = None
     lines = []
     if signal_model and (not control or control == "unconstrained"):
         if adaptive_refs is None:
@@ -448,10 +882,9 @@ def rank(
             # VW conditions on the actual preceding choices. Constrain those
             # slots to their logged actions, then draw once from this mask.
             slot = f"ccb slot {','.join(map(str, mask))} 'seed={request_seed}-{pos} |"
-            with _workspace_lock:
-                distribution = _serving_workspace(model).predict(
-                    "\n".join([*lines, slot])
-                )[-1]
+            if workspace is None:
+                workspace = _get_thread_workspace(model)
+            distribution = workspace.predict("\n".join([*lines, slot]))[-1]
             action, probability = distribution[0]
             probs = np.array([p for _, p in distribution if p > 0])
             entropy = float(-(probs * np.log2(probs)).sum())

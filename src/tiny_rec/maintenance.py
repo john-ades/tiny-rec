@@ -3,12 +3,64 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import zlib
 from contextlib import closing
 
 from .engine import DECISION_TTL
 from .store import connect, initialize, loads
+
+_BATCH_SIZE = 500
+_COMPACT_BYTES = 4 << 20
+
+
+def _inventory_base(db, app, key):
+    row = db.execute(
+        "SELECT rowid FROM feed_inventories WHERE id=? AND app=?", (key, app)
+    ).fetchone()
+    if row is None:
+        return None
+    # With packed()'s sorted JSON keys the parent digest comes first. Read
+    # only a prefix even for a million-row base or a large relabeling patch.
+    with db.blobopen("feed_inventories", "payload", row[0], readonly=True) as blob:
+        head = zlib.decompressobj().decompress(blob.read(1024), 256).lstrip()
+        if head.startswith(b"["):
+            return None
+        match = re.match(rb'\{"base":"([a-f0-9]{64})",', head)
+        if match:
+            return match[1].decode("ascii")
+        # Accept noncanonical JSON from older or external writers.
+        blob.seek(0)
+        raw = loads(blob.read())
+        return raw.get("base") if isinstance(raw, dict) else None
+
+
+def _keep_inventory(db, app, key):
+    # The temporary table deduplicates shared bases and breaks cycles. Unlike
+    # a process-wide Python set it can spill to disk on a long-lived ledger.
+    while key:
+        inserted = db.execute(
+            "INSERT OR IGNORE INTO kept_inventories VALUES (?,?)", (app, key)
+        )
+        if not inserted.rowcount:
+            break
+        key = _inventory_base(db, app, key)
+
+
+def _delete_decisions(db, keys, dry_run):
+    if dry_run:
+        return sum(
+            db.execute(
+                "SELECT COUNT(*) FROM impressions WHERE app=? AND request_id=?", key
+            ).fetchone()[0]
+            for key in keys
+        )
+    deleted = db.executemany(
+        "DELETE FROM impressions WHERE app=? AND request_id=?", keys
+    ).rowcount
+    db.executemany("DELETE FROM decisions WHERE app=? AND request_id=?", keys)
+    return deleted
 
 
 def prune(
@@ -53,93 +105,87 @@ def prune(
                 )
             }
 
-            to_delete: list[tuple[str, str]] = []
-            to_compact: list[tuple[bytes, str, str]] = []
-            kept_inventories: set[str] = set()
-            protected = 0
-            retained = 0
-
-            for row in db.execute(
-                "SELECT app, request_id, surface, policy_revision, created, audit FROM decisions"
-            ):
-                row_app = row["app"]
-                scope = (row_app, row["surface"], row["policy_revision"])
-                created = float(row["created"])
-                raw_audit = row["audit"]
-
-                if app is not None and row_app != app:
-                    inv = loads(raw_audit).get("feed", {}).get("inventory")
-                    if inv:
-                        kept_inventories.add(inv)
-                    retained += 1
-                    continue
-
-                horizon = horizons.get(scope, float(DECISION_TTL))
-                trial_start = running_trials.get(scope)
-                in_active_window = created >= current - horizon
-                in_running_trial = trial_start is not None and created >= trial_start
-
-                if created < cutoff and not in_active_window and not in_running_trial:
-                    to_delete.append((row_app, row["request_id"]))
-                    continue
-
-                if created < cutoff and (in_active_window or in_running_trial):
-                    protected += 1
-                retained += 1
-                parsed = loads(raw_audit)
-                inv = parsed.get("feed", {}).get("inventory")
-                if inv:
-                    kept_inventories.add(inv)
-                if (
-                    compact_audits
-                    and isinstance(raw_audit, str)
-                    and created < current - DECISION_TTL
-                ):
-                    to_compact.append(
-                        (
-                            zlib.compress(raw_audit.encode(), level=6),
-                            row_app,
-                            row["request_id"],
-                        )
-                    )
-
-            impressions_deleted = 0
-            for d_app, req_id in to_delete:
-                cnt = db.execute(
-                    "SELECT COUNT(*) FROM impressions WHERE app=? AND request_id=?",
-                    (d_app, req_id),
-                ).fetchone()[0]
-                impressions_deleted += cnt
-                if not dry_run:
-                    db.execute(
-                        "DELETE FROM impressions WHERE app=? AND request_id=?",
-                        (d_app, req_id),
-                    )
-                    db.execute(
-                        "DELETE FROM decisions WHERE app=? AND request_id=?",
-                        (d_app, req_id),
-                    )
-
-            if not dry_run and to_compact:
-                db.executemany(
-                    "UPDATE decisions SET audit=? WHERE app=? AND request_id=?",
-                    to_compact,
-                )
-
-            inv_rows = (
-                db.execute(
-                    "SELECT id FROM feed_inventories WHERE app=?", (app,)
-                ).fetchall()
-                if app is not None
-                else db.execute("SELECT id FROM feed_inventories").fetchall()
+            db.execute(
+                """CREATE TEMP TABLE kept_inventories(
+                    app TEXT, id TEXT, PRIMARY KEY(app,id)) WITHOUT ROWID"""
             )
-            stale_inventories = [
-                (r["id"],) for r in inv_rows if r["id"] not in kept_inventories
-            ]
-            if not dry_run and stale_inventories:
-                db.executemany(
-                    "DELETE FROM feed_inventories WHERE id=?", stale_inventories
-                )
+            protected = retained = deleted = impressions_deleted = compacted = 0
+            if app is not None:
+                # The report historically includes other apps in the retained
+                # count. Their audits and inventory dependencies stay untouched.
+                retained = db.execute(
+                    "SELECT COUNT(*) FROM decisions WHERE app IS NOT ?", (app,)
+                ).fetchone()[0]
+            # Close the read cursor before modifying its source table. Updating
+            # the audit leaves rowids stable, so a row cannot move between pages.
+            last = float("-inf")
+            while True:
+                to_delete = []
+                to_compact = []
+                keep = set()
+                size = 0
+                first = last
+                with closing(
+                    db.execute(
+                        """SELECT rowid, app, request_id, surface, policy_revision, created, audit
+                           FROM decisions WHERE rowid > ? AND (? IS NULL OR app=?)
+                           ORDER BY rowid LIMIT ?""",
+                        (last, app, app, _BATCH_SIZE),
+                    )
+                ) as rows:
+                    for row in rows:
+                        last = row["rowid"]
+                        row_app = row["app"]
+                        scope = (row_app, row["surface"], row["policy_revision"])
+                        created = float(row["created"])
+                        if created < cutoff:
+                            horizon = horizons.get(scope, DECISION_TTL)
+                            trial = running_trials.get(scope)
+                            if created < current - horizon and (
+                                trial is None or created < trial
+                            ):
+                                to_delete.append((row_app, row["request_id"]))
+                                continue
+                            protected += 1
+                        retained += 1
+                        raw = row["audit"]
+                        inv = loads(raw).get("feed", {}).get("inventory")
+                        if inv:
+                            keep.add((row_app, inv))
+                        if (
+                            compact_audits
+                            and isinstance(raw, str)
+                            and created < current - DECISION_TTL
+                        ):
+                            compacted += 1
+                            if not dry_run:
+                                blob = zlib.compress(raw.encode(), level=6)
+                                to_compact.append((blob, row_app, row["request_id"]))
+                                size += len(blob)
+                                if size >= _COMPACT_BYTES:
+                                    break
+                if last == first:
+                    break
+                for row_app, key in keep:
+                    _keep_inventory(db, row_app, key)
+                if to_delete:
+                    deleted += len(to_delete)
+                    impressions_deleted += _delete_decisions(db, to_delete, dry_run)
+                if to_compact:
+                    db.executemany(
+                        "UPDATE decisions SET audit=? WHERE app=? AND request_id=?",
+                        to_compact,
+                    )
+
+            action = "SELECT COUNT(*) FROM" if dry_run else "DELETE FROM"
+            stale = db.execute(
+                f"""{action} feed_inventories
+                    WHERE (? IS NULL OR app=?) AND NOT EXISTS (
+                        SELECT 1 FROM kept_inventories AS k
+                        WHERE k.app=feed_inventories.app AND k.id=feed_inventories.id)""",
+                (app, app),
+            )
+            inventories_deleted = stale.fetchone()[0] if dry_run else stale.rowcount
 
         vacuumed = False
         if vacuum and not dry_run:
@@ -150,10 +196,10 @@ def prune(
     return {
         "dry_run": dry_run,
         "cutoff": cutoff,
-        "decisions_deleted": len(to_delete),
+        "decisions_deleted": deleted,
         "impressions_deleted": impressions_deleted,
-        "inventories_deleted": len(stale_inventories),
-        "audits_compacted": len(to_compact),
+        "inventories_deleted": inventories_deleted,
+        "audits_compacted": compacted,
         "decisions_retained": retained,
         "protected_decisions": protected,
         "vacuumed": vacuumed,

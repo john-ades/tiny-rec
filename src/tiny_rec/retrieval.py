@@ -1,10 +1,16 @@
 """Independent space retrieval. All candidate indices refer to eligible rows only."""
 
-from dataclasses import dataclass
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, fields
+from math import isqrt
 
 import numpy as np
 
-from .vectors import maxsim
+from . import vectors
+
+TILE = 8192
+DEFAULT_IVF_MIN_DOCS = 150_000
 
 
 @dataclass
@@ -15,17 +21,711 @@ class Signal:
     similarity: np.ndarray
     positive: np.ndarray
     negative: np.ndarray
+    skipped: np.ndarray | None = None
+    probe_units: tuple[np.ndarray, np.ndarray] | None = None
 
     @property
     def score(self):
         return self.positive + self.negative
 
 
-@dataclass
-class DenseIndex:
-    ids: tuple[str, ...]
+class _SpaceIndex:
+    """doc_rows lists members in segment order, or None for full coverage.
+
+    doc_to_pos maps a segment row to a physical position. Even a full
+    space needs that map when IVF reorders its vectors.
+    """
+
+    __slots__ = ()
+    doc_rows: np.ndarray | None
+    doc_to_pos: np.ndarray | None
+
+    def pos_of(self, doc_row: int) -> int:
+        return doc_row if self.doc_to_pos is None else int(self.doc_to_pos[doc_row])
+
+    def has_doc_row(self, doc_row: int) -> bool:
+        return self.pos_of(doc_row) >= 0
+
+
+def _restore(matrix, inv_norms, key):
+    rows = matrix[key]
+    if inv_norms is not None:
+        rows = rows.astype(np.float32) * inv_norms[key, None]
+    elif rows.ndim == 2 or rows.ctypes.data % 16:
+        # Keep queries independent of the index. BLAS can take a different
+        # reduction path for aliased MaxSim operands or unaligned centers.
+        rows = rows.copy()
+    return rows
+
+
+@dataclass(slots=True, frozen=True)
+class SphericalIVF:
+    """Contiguous cluster ranges in the index's sole dense matrix."""
+
+    centroids: np.ndarray
+    list_indptr: np.ndarray
+    pos_to_doc_row: np.ndarray
+    sketch_pos: np.ndarray
+    ivf_min_docs: int = DEFAULT_IVF_MIN_DOCS
+
+
+@dataclass(slots=True)
+class DenseIndex(_SpaceIndex):
+    kind = "dense"
+    ids: tuple[str, ...] | None
     matrix: np.ndarray
     starts: np.ndarray | None
+    ends: np.ndarray | None = None
+    inv_norms: np.ndarray | None = None
+    centers: np.ndarray | None = None
+    center_inv_norms: np.ndarray | None = None
+    doc_rows: np.ndarray | None = None
+    doc_to_pos: np.ndarray | None = None
+    ivf: SphericalIVF | None = None
+
+    def __post_init__(self):
+        # Also support legacy DenseIndex(ids, matrix, starts) callers.
+        if self.starts is None:
+            self.centers = self.matrix
+            self.center_inv_norms = self.inv_norms
+        elif self.ends is None:
+            self.ends = np.append(self.starts[1:], len(self.matrix))
+
+    @property
+    def doc_count(self):
+        return len(self.matrix) if self.starts is None else len(self.starts)
+
+    def get_block(self, pos):
+        if self.starts is None:
+            return vectors.Block(self.kind, [self.get_center(pos)])
+        assert self.ends is not None
+        rows = _restore(
+            self.matrix, self.inv_norms, slice(self.starts[pos], self.ends[pos])
+        )
+        return vectors.Block(self.kind, list(rows))
+
+    def get_center(self, pos):
+        if self.centers is None:
+            return vectors.center(self.get_block(pos))
+        return _restore(self.centers, self.center_inv_norms, pos)
+
+
+@dataclass(slots=True)
+class MultivectorIndex(_SpaceIndex):
+    kind = "multivector"
+    doc_rows: np.ndarray | None
+    doc_to_pos: np.ndarray | None
+    part_indptr: np.ndarray
+    row_indptr: np.ndarray
+    tokens: np.ndarray
+    token_inv_norms: np.ndarray | None
+    uniform_length: int
+    centers: np.ndarray
+    center_inv_norms: np.ndarray | None
+    ids: tuple[str, ...] | None = None
+
+    @property
+    def doc_count(self):
+        return len(self.centers)
+
+    def get_block(self, pos):
+        rows = [
+            _restore(
+                self.tokens, self.token_inv_norms, slice(*self.row_indptr[p : p + 2])
+            )
+            for p in range(*self.part_indptr[pos : pos + 2])
+        ]
+        return vectors.Block(self.kind, rows)
+
+    def get_center(self, pos):
+        return _restore(self.centers, self.center_inv_norms, pos)
+
+
+def _sparse_row(indices, values):
+    return dict(zip(indices.tolist(), values.tolist(), strict=True))
+
+
+@dataclass(slots=True)
+class SparseIndex(_SpaceIndex):
+    kind = "sparse"
+    doc_rows: np.ndarray | None
+    doc_to_pos: np.ndarray | None
+    part_indptr: np.ndarray
+    nnz_indptr: np.ndarray
+    indices: np.ndarray
+    values: np.ndarray
+    single_center_inv_norm: np.ndarray
+    multi_centers: dict[int, tuple[np.ndarray, np.ndarray]]
+    unique_terms: np.ndarray
+    post_indptr: np.ndarray
+    post_part_id: np.ndarray
+    post_values: np.ndarray
+    part_to_pos: np.ndarray
+    ids: tuple[str, ...] | None = None
+
+    @property
+    def doc_count(self):
+        return len(self.part_indptr) - 1
+
+    def get_block(self, pos):
+        rows = []
+        for p in range(*self.part_indptr[pos : pos + 2]):
+            s = slice(*self.nnz_indptr[p : p + 2])
+            rows.append(_sparse_row(self.indices[s], self.values[s]))
+        return vectors.Block(self.kind, rows)
+
+    def get_center(self, pos):
+        if pos in self.multi_centers:
+            return _sparse_row(*self.multi_centers[pos])
+        p = self.part_indptr[pos]
+        s = slice(*self.nnz_indptr[p : p + 2])
+        scale = self.single_center_inv_norm[pos]
+        if not scale:  # Tiny valid weights can have a reciprocal outside float32.
+            return vectors.center(self.get_block(pos))
+        return _sparse_row(self.indices[s], self.values[s] * scale)
+
+    def compute_centers(self, start, stop):
+        # Carried delta rows already have their normalized centers.
+        counts = np.diff(self.part_indptr[start : stop + 1])
+        singles = np.flatnonzero(counts == 1) + start
+        first, last = self.part_indptr[start], self.part_indptr[stop]
+        offsets = self.nnz_indptr[first : last + 1]
+        # Square in float64 since sparse weights need not be normalized.
+        squares = np.square(self.values[offsets[0] : offsets[-1]], dtype=np.float64)
+        norms = np.add.reduceat(squares, offsets[:-1] - offsets[0])
+        scales = 1 / np.sqrt(norms[self.part_indptr[singles] - first])
+        scales[scales > np.finfo(np.float32).max] = 0
+        self.single_center_inv_norm[singles] = scales
+        for pos in np.flatnonzero(counts > 1) + start:
+            center = vectors.center(self.get_block(pos))
+            terms = np.asarray(sorted(center), dtype="<i8")
+            weights = np.asarray([center[t] for t in terms], dtype="<f4")
+            terms.flags.writeable = weights.flags.writeable = False
+            self.multi_centers[int(pos)] = terms, weights
+
+    def build_postings(self):
+        # Stable sort preserves ascending part order within each term's postings.
+        order = self.indices.argsort(kind="stable")
+        sorted_terms = self.indices[order]
+        starts = np.flatnonzero(sorted_terms[1:] != sorted_terms[:-1]) + 1
+        self.post_indptr = np.r_[0, starts, len(order)].astype(np.int64, copy=False)
+        self.unique_terms = sorted_terms[self.post_indptr[:-1]]
+        del sorted_terms, starts
+        parts = np.repeat(
+            np.arange(len(self.part_to_pos), dtype=np.int32), np.diff(self.nnz_indptr)
+        )
+        self.post_part_id = parts[order]
+        self.post_values = self.values[order]
+
+
+Index = DenseIndex | SparseIndex | MultivectorIndex
+
+
+@dataclass(slots=True)
+class SpaceSize:
+    kind: str
+    width: int
+    docs: int = 0
+    parts: int = 0
+    entries: int = 0
+    uniform_length: int = 0
+
+    def _observe_length(self, length):
+        if not self.docs:
+            self.uniform_length = length
+        elif length != self.uniform_length:
+            self.uniform_length = 0
+
+    def count(self, lengths):
+        if self.kind == "multivector":
+            self._observe_length(lengths[0] if len(lengths) == 1 else 0)
+        self.docs += 1
+        self.parts += len(lengths)
+        self.entries += sum(lengths)
+
+    def count_from(self, index: Index, positions: np.ndarray):
+        """Size surviving rows from offsets alone, including newly uniform subsets."""
+        n = len(positions)
+        if not n:
+            return
+        if isinstance(index, DenseIndex):
+            parts = n
+            if index.starts is not None:
+                assert index.ends is not None
+                parts = int((index.ends[positions] - index.starts[positions]).sum())
+            entries = parts
+        else:
+            start = index.part_indptr[positions]
+            stop = index.part_indptr[positions + 1]
+            parts = int((stop - start).sum())
+            if isinstance(index, MultivectorIndex):
+                lengths = index.row_indptr[stop] - index.row_indptr[start]
+                uniform = parts == n and np.all(lengths == lengths[0])
+                self._observe_length(int(lengths[0]) if uniform else 0)
+            else:
+                lengths = index.nnz_indptr[stop] - index.nnz_indptr[start]
+            entries = int(lengths.sum())
+        self.docs += n
+        self.parts += parts
+        self.entries += entries
+
+    def allocate(self, n, dtype, ids) -> Index:
+        m, p, k = self.docs, self.parts, self.entries
+        partial = m != n
+        doc_rows = np.empty(m, np.int32) if partial else None
+        doc_to_pos = np.full(n, -1, np.int32) if partial else None
+        if partial:
+            ids = None
+        if self.kind == "sparse":
+            return SparseIndex(
+                doc_rows,
+                doc_to_pos,
+                part_indptr=np.zeros(m + 1, np.int32),
+                nnz_indptr=np.zeros(p + 1, np.int64),
+                indices=np.empty(k, "<i8"),
+                values=np.empty(k, "<f4"),
+                single_center_inv_norm=np.zeros(m, "<f4"),
+                multi_centers={},
+                unique_terms=np.empty(0, np.int64),
+                post_indptr=np.empty(0, np.int64),
+                post_part_id=np.empty(0, np.int32),
+                post_values=np.empty(0, "<f4"),
+                part_to_pos=np.empty(p, np.int32),
+                ids=ids,
+            )
+
+        def norms(count):
+            return np.empty(count, "<f4") if dtype == "float16" else None
+
+        centers = np.empty((m, self.width), dtype)
+        center_norms = norms(m)
+        if self.kind == "multivector":
+            return MultivectorIndex(
+                doc_rows,
+                doc_to_pos,
+                part_indptr=np.zeros(m + 1, np.int32),
+                row_indptr=np.zeros(p + 1, np.int64),
+                tokens=np.empty((k, self.width), dtype),
+                token_inv_norms=norms(k),
+                uniform_length=self.uniform_length,
+                centers=centers,
+                center_inv_norms=center_norms,
+                ids=ids,
+            )
+        return DenseIndex(
+            ids,
+            centers if m == p else np.empty((p, self.width), dtype),
+            starts=None if m == p else np.empty(m, np.int32),
+            ends=None if m == p else np.empty(m, np.int32),
+            inv_norms=center_norms if m == p else norms(p),
+            centers=centers,
+            center_inv_norms=center_norms,
+            doc_rows=doc_rows,
+            doc_to_pos=doc_to_pos,
+        )
+
+
+def _calibrate(matrix, inv_norms, start, stop):
+    """Correct each quantized row's radial error with bounded scratch space."""
+    if inv_norms is None:
+        return
+    step = max(1, 262144 // matrix.shape[1])
+    for i in range(start, stop, step):
+        span = slice(i, min(i + step, stop))
+        tile = matrix[span].astype(np.float32)
+        inv_norms[span] = 1 / np.sqrt(
+            np.einsum("ij,ij->i", tile, tile, dtype=np.float64)
+        )
+
+
+def _assign_centroids(matrix, centroids, inv_norms=None):
+    labels = np.empty(len(matrix), np.int32)
+    for start in range(0, len(matrix), TILE):
+        span = slice(start, start + TILE)
+        rows = matrix[span].astype(np.float32, copy=inv_norms is not None)
+        if inv_norms is not None:
+            rows *= inv_norms[span, None]
+        labels[span] = (rows @ centroids.T).argmax(axis=1)
+    return labels
+
+
+def _train_centroids(matrix, inv_norms):
+    count = len(matrix)
+    k = min(count, 2048, max(32, isqrt(count)))
+    n = min(count, max(TILE, 32 * k))
+    sample = np.linspace(0, count - 1, n, dtype=np.int32)
+    train = np.empty((n, matrix.shape[1]), np.float32)
+    for start in range(0, n, TILE):
+        span = slice(start, start + TILE)
+        train[span] = matrix[sample[span]]
+        if inv_norms is not None:
+            train[span] *= inv_norms[sample[span], None]
+
+    rng = np.random.default_rng(17)
+    centroids = train[rng.choice(n, k, replace=False)]
+    previous = None
+    for _ in range(12):
+        labels = _assign_centroids(train, centroids)
+        if previous is not None and np.array_equal(labels, previous):
+            break
+        previous = labels
+        # Reduce contiguous rows in sample order. This avoids the cost of
+        # scattering each coordinate separately into a dense sum matrix.
+        order = np.argsort(labels, kind="stable")
+        bounds = np.cumsum(np.bincount(labels, minlength=k))
+        sums = np.empty_like(centroids)
+        first = 0
+        for j, stop in enumerate(bounds):
+            sums[j] = train[order[first:stop]].sum(axis=0)
+            first = stop
+        norms = np.linalg.norm(sums, axis=1)
+        valid = norms > 1e-12
+        # Empty or cancelling clusters retain their previous unit vector.
+        centroids[valid] = sums[valid] / norms[valid, None]
+    return centroids
+
+
+def _permute_dense_rows(matrix, order):
+    """Apply matrix[:] = matrix[order] with bounded vector scratch space."""
+    if np.all(order[1:] > order[:-1]):
+        return
+    count = len(order)
+    source = order.copy()
+    target = np.empty_like(order)
+    target[source] = np.arange(count, dtype=np.int32)
+    step = min(TILE, max(1, (8 << 20) // matrix.strides[0]))
+    for start in range(0, count, step):
+        stop = min(count, start + step)
+        take = source[start:stop]
+        tile = matrix[take]
+        # Any overwritten row needed later can occupy a slot freed by this
+        # tile. Update both directions only for those relocated rows.
+        holes = take[take >= stop]
+        displaced = start + np.flatnonzero(target[start:stop] >= stop)
+        matrix[holes] = matrix[displaced]
+        target[holes] = target[displaced]
+        source[target[holes]] = holes
+        matrix[start:stop] = tile
+        del tile
+
+
+def _build_spherical_ivf(
+    matrix, inv_norms, doc_rows, n_segment_docs, *, ivf_min_docs=DEFAULT_IVF_MIN_DOCS
+):
+    """Group a single-part dense space by centroid before freezing the segment."""
+    centroids = _train_centroids(matrix, inv_norms)
+    labels = _assign_centroids(matrix, centroids, inv_norms)
+    pointers = np.zeros(len(centroids) + 1, np.int32)
+    np.cumsum(np.bincount(labels, minlength=len(centroids)), out=pointers[1:])
+    order = np.argsort(labels, kind="stable").astype(np.int32)
+    del labels
+    _permute_dense_rows(matrix, order)
+    if inv_norms is not None:
+        inv_norms[:] = inv_norms[order]
+
+    # Keep the cone sample uniform in the original space's document order,
+    # including for a partial space whose segment row numbers have gaps.
+    m = len(matrix)
+    pos_to_doc_row = order if doc_rows is None else doc_rows[order]
+    doc_to_pos = np.full(n_segment_docs, -1, np.int32)
+    doc_to_pos[pos_to_doc_row] = np.arange(m, dtype=np.int32)
+    sketch = np.linspace(0, m - 1, min(m, 4096), dtype=np.int32)
+    sketch_pos = doc_to_pos[sketch if doc_rows is None else doc_rows[sketch]]
+    for array in (centroids, pointers, pos_to_doc_row, sketch_pos):
+        array.flags.writeable = False
+    return SphericalIVF(
+        centroids, pointers, pos_to_doc_row, sketch_pos, ivf_min_docs
+    ), doc_to_pos
+
+
+def _copy_offsets(source, target, rows, dest):
+    """Rebase a contiguous range of CSR offsets and return its child slices."""
+    start, stop = int(source[rows.start]), int(source[rows.stop])
+    offset = int(target[dest.start])
+    target[dest.start + 1 : dest.stop + 1] = source[rows.start + 1 : rows.stop + 1] + (
+        offset - start
+    )
+    return slice(start, stop), slice(offset, offset + stop - start)
+
+
+@dataclass(slots=True)
+class IndexBuilder:
+    """Fill one space in segment order without retaining borrowed SQLite buffers."""
+
+    index: Index
+    pos: int = 0
+    part: int = 0
+    entry: int = 0
+    _calibrated: tuple[int, int, int] = (0, 0, 0)
+
+    def append(self, doc_row, rows):
+        index = self.index
+        m, p, k = self.pos, self.part, self.entry
+        end = p + len(rows)
+        if index.doc_rows is not None:
+            assert index.doc_to_pos is not None
+            index.doc_rows[m] = doc_row
+            index.doc_to_pos[doc_row] = m
+        if isinstance(index, DenseIndex):
+            index.matrix[p:end] = rows
+            if index.starts is not None:
+                assert index.ends is not None and index.centers is not None
+                index.starts[m], index.ends[m] = p, end
+                index.centers[m] = vectors.center(vectors.Block(index.kind, list(rows)))
+        elif isinstance(index, MultivectorIndex):
+            index.part_indptr[m + 1] = end
+            for i, tokens in enumerate(rows, p):
+                index.tokens[k : k + len(tokens)] = tokens
+                k += len(tokens)
+                index.row_indptr[i + 1] = k
+            index.centers[m] = vectors.center(vectors.Block(index.kind, rows))
+        else:
+            index.part_indptr[m + 1] = end
+            index.part_to_pos[p:end] = m
+            for i, (terms, weights) in enumerate(rows, p):
+                index.indices[k : k + len(terms)] = terms
+                index.values[k : k + len(terms)] = weights
+                k += len(terms)
+                index.nnz_indptr[i + 1] = k
+        self.pos, self.part, self.entry = m + 1, end, k
+
+    def _calibrate_pending(self):
+        """Process only newly appended rows, never re-quantize carried vectors."""
+        m, p, k = self._calibrated
+        if m == self.pos:
+            return
+        index = self.index
+        if isinstance(index, SparseIndex):
+            index.compute_centers(m, self.pos)
+        else:
+            _calibrate(index.centers, index.center_inv_norms, m, self.pos)
+            if isinstance(index, MultivectorIndex):
+                _calibrate(index.tokens, index.token_inv_norms, k, self.entry)
+            elif index.starts is not None:
+                _calibrate(index.matrix, index.inv_norms, p, self.part)
+
+    def copy_from(self, source: Index, positions: np.ndarray, doc_rows: np.ndarray):
+        """Append sorted positions from a previous delta directly into the new one."""
+        if not len(positions):
+            return
+        self._calibrate_pending()
+        index = self.index
+        if index.doc_rows is not None:
+            assert index.doc_to_pos is not None
+            end = self.pos + len(positions)
+            index.doc_rows[self.pos : end] = doc_rows
+            index.doc_to_pos[doc_rows] = np.arange(self.pos, end, dtype=np.int32)
+        # Break only at gaps so even long token matrices copy without gather buffers.
+        start = int(positions[0])
+        for gap in np.flatnonzero(np.diff(positions) != 1):
+            self._copy_run(source, slice(start, int(positions[gap]) + 1))
+            start = int(positions[gap + 1])
+        self._copy_run(source, slice(start, int(positions[-1]) + 1))
+        self._calibrated = self.pos, self.part, self.entry
+
+    def _copy_run(self, source, rows):
+        index = self.index
+        dest = slice(self.pos, self.pos + rows.stop - rows.start)
+        if isinstance(index, DenseIndex):
+            parts = rows
+            if source.starts is not None:
+                parts = slice(
+                    int(source.starts[rows.start]), int(source.ends[rows.stop - 1])
+                )
+            out = slice(self.part, self.part + parts.stop - parts.start)
+            index.matrix[out] = source.matrix[parts]
+            if index.inv_norms is not None:
+                index.inv_norms[out] = source.inv_norms[parts]
+            if index.starts is not None:
+                assert index.ends is not None
+                if source.starts is None:
+                    index.starts[dest] = np.arange(out.start, out.stop)
+                    index.ends[dest] = index.starts[dest] + 1
+                else:
+                    shift = out.start - parts.start
+                    index.starts[dest] = source.starts[rows] + shift
+                    index.ends[dest] = source.ends[rows] + shift
+        else:
+            parts, out = _copy_offsets(
+                source.part_indptr, index.part_indptr, rows, dest
+            )
+            if isinstance(index, MultivectorIndex):
+                data, target = _copy_offsets(
+                    source.row_indptr, index.row_indptr, parts, out
+                )
+                index.tokens[target] = source.tokens[data]
+                if index.token_inv_norms is not None:
+                    index.token_inv_norms[target] = source.token_inv_norms[data]
+            else:
+                data, target = _copy_offsets(
+                    source.nnz_indptr, index.nnz_indptr, parts, out
+                )
+                index.indices[target] = source.indices[data]
+                index.values[target] = source.values[data]
+                index.part_to_pos[out] = source.part_to_pos[parts] + (
+                    dest.start - rows.start
+                )
+                index.single_center_inv_norm[dest] = source.single_center_inv_norm[rows]
+                if source.multi_centers:
+                    counts = np.diff(source.part_indptr[rows.start : rows.stop + 1])
+                    for i in np.flatnonzero(counts > 1):
+                        index.multi_centers[dest.start + int(i)] = source.multi_centers[
+                            rows.start + i
+                        ]
+            self.entry = target.stop
+        if isinstance(index, MultivectorIndex) or (
+            isinstance(index, DenseIndex) and index.starts is not None
+        ):
+            assert index.centers is not None
+            index.centers[dest] = source.centers[rows]
+            if index.center_inv_norms is not None:
+                index.center_inv_norms[dest] = source.center_inv_norms[rows]
+        self.pos, self.part = dest.stop, out.stop
+
+    def finish(self, *, ivf_min_docs: int | None = None):
+        index = self.index
+        if self.pos != index.doc_count:
+            raise ValueError("Inconsistent catalog size")
+        self._calibrate_pending()
+        if isinstance(index, SparseIndex):
+            index.build_postings()
+        elif (
+            isinstance(index, DenseIndex)
+            and index.starts is None
+            and ivf_min_docs is not None
+            and self.pos >= ivf_min_docs
+        ):
+            n = self.pos if index.doc_to_pos is None else len(index.doc_to_pos)
+            index.ivf, index.doc_to_pos = _build_spherical_ivf(
+                index.matrix,
+                index.inv_norms,
+                index.doc_rows,
+                n,
+                ivf_min_docs=ivf_min_docs,
+            )
+        for field in fields(index):
+            array = getattr(index, field.name)
+            if isinstance(array, np.ndarray):
+                array.flags.writeable = False
+        return index
+
+
+def build_indexes(
+    docs, spaces, *, vector_dtype="float32", ivf_min_docs=DEFAULT_IVF_MIN_DOCS
+):
+    """Build the same indexes from standalone, already-decoded document dicts."""
+    if vector_dtype not in ("float16", "float32"):
+        raise ValueError("vector_dtype must be 'float16' or 'float32'")
+    sizes = {}
+    ids = tuple(d["id"] for d in docs.values())
+    for doc in docs.values():
+        for space, block in doc["blocks"].items():
+            lengths = [1 if block.kind == "dense" else len(r) for r in block.rows]
+            if space not in sizes:
+                sizes[space] = SpaceSize(*spaces[space])
+            sizes[space].count(lengths)
+    builders = {
+        space: IndexBuilder(size.allocate(len(ids), vector_dtype, ids))
+        for space, size in sizes.items()
+    }
+    for row, doc in enumerate(docs.values()):
+        for space, block in doc["blocks"].items():
+            rows = block.rows
+            if block.kind == "sparse":
+                rows = []
+                for values in block.rows:
+                    terms = sorted(values)
+                    rows.append((terms, [values[t] for t in terms]))
+            builders[space].append(row, rows)
+    indexes = {
+        space: builder.finish(ivf_min_docs=ivf_min_docs)
+        for space, builder in builders.items()
+    }
+    for index in indexes.values():
+        if index.doc_rows is not None:
+            index.ids = tuple(ids[i] for i in index.doc_rows)
+    return indexes
+
+
+@dataclass(slots=True, frozen=True)
+class CompositeSpaceIndex:
+    """Rows >= 0 address the base, ~row addresses the delta."""
+
+    base: Index | None
+    base_alive: np.ndarray
+    delta: Index | None
+    merged_rows: Callable[[], np.ndarray]
+
+    @property
+    def kind(self):
+        source = self.base or self.delta
+        assert source is not None
+        return source.kind
+
+    @property
+    def doc_count(self):
+        n = self.delta.doc_count if self.delta is not None else 0
+        if self.base is not None:
+            rows = self.base.doc_rows
+            n += np.count_nonzero(
+                self.base_alive if rows is None else self.base_alive[rows]
+            )
+        return n
+
+    def groups(self, rows):
+        """Yield (physical index, output slots, local positions) for live rows."""
+        in_delta = rows < 0
+        for source, mask in ((self.base, ~in_delta), (self.delta, in_delta)):
+            if source is None:
+                continue
+            out = np.flatnonzero(mask).astype(np.int32)
+            pos = rows[out]
+            if source is self.base:
+                live = self.base_alive[pos]
+                if not live.all():
+                    out, pos = out[live], pos[live]
+            else:
+                pos = ~pos
+            if source.doc_to_pos is not None:
+                pos = source.doc_to_pos[pos]
+                present = pos >= 0
+                out, pos = out[present], pos[present]
+            if len(pos):
+                yield source, out, pos
+
+    def matching(self, rows):
+        present = np.zeros(len(rows), dtype=bool)
+        for _, out, _ in self.groups(rows):
+            present[out] = True
+        return np.flatnonzero(present).astype(np.int32)
+
+    @property
+    def matrix(self):
+        """Materialize the live dense matrix only for explicit inspection."""
+        if self.kind != "dense":
+            raise AttributeError("matrix is only available for dense indexes")
+        all_rows = self.merged_rows()
+        groups = tuple(self.groups(all_rows[self.matching(all_rows)]))
+        if groups:
+            matrices = [idx.matrix for idx, _, _ in groups]
+            count = sum(
+                len(pos)
+                if idx.starts is None
+                else int((idx.ends[pos] - idx.starts[pos]).sum())
+                for idx, _, pos in groups
+            )
+            matrix = np.empty((count, matrices[0].shape[1]), matrices[0].dtype)
+            start = 0
+            for rows, _ in _dense_tiles(groups, matrices, TILE):
+                cuts = np.flatnonzero(np.diff(rows) != 1) + 1
+                _gather_into(matrix[start : start + len(rows)], matrices, rows, cuts)
+                start += len(rows)
+        else:
+            source = self.base or self.delta
+            assert isinstance(source, DenseIndex)
+            matrix = source.matrix[:0]
+        matrix.flags.writeable = False
+        return matrix
 
 
 def dense_matrix(blocks):
@@ -38,54 +738,371 @@ def dense_matrix(blocks):
     return parts, starts
 
 
-def build_indexes(docs, spaces):
-    """Cache by catalog generation. Keep each dense vector in one backing matrix."""
-    from collections import defaultdict
+def _space_rows(docs, space):
+    """Return eligible sequence indices, never absolute catalog rows."""
+    segment = getattr(docs, "_segment", None)
+    if segment is not None:
+        index = segment.indexes.get(space)
+        if index is None:
+            return (), None
+        if isinstance(index, CompositeSpaceIndex):
+            # Catalog sequences already exclude tombstones and replaced rows.
+            if (
+                index.base is not None
+                and index.base.doc_rows is None
+                and (
+                    (index.delta is not None and index.delta.doc_rows is None)
+                    or segment.delta is None
+                )
+            ):
+                return np.arange(len(docs), dtype=np.int32), index.kind
+            return index.matching(docs._rows), index.kind
+        if index.doc_rows is None:
+            return np.arange(len(docs), dtype=np.int32), index.kind
+        return np.flatnonzero(index.doc_to_pos[docs._rows] >= 0), index.kind
+    indices = [i for i, d in enumerate(docs) if space in d["blocks"]]
+    if not indices:
+        return (), None
+    blocks = docs[indices[0]]["blocks"]
+    segment = getattr(blocks, "_segment", None)
+    kind = segment.indexes[space].kind if segment is not None else blocks[space].kind
+    return np.asarray(indices, dtype=np.int32), kind
 
-    indexes = {}
-    by_space = defaultdict(list)
-    for doc in docs.values():
-        for space in doc["blocks"]:
-            if spaces[space][0] != "multivector":
-                by_space[space].append(doc)
-    for space, items in by_space.items():
-        kind = spaces[space][0]
-        blocks = [d["blocks"][space] for d in items]
-        if kind == "sparse":
-            terms = defaultdict(list)
-            for doc, b in zip(items, blocks, strict=True):
-                for n, row in enumerate(b.rows):
-                    for term, value in row.items():
-                        terms[term].append((doc["id"], n, value))
-            indexes[space] = terms
+
+def _index_rows(docs, indices, space, indexes):
+    """Map eligible slots to one or two physical indexes, preserving draw order."""
+    segment = getattr(docs, "_segment", None)
+    if segment is not None:
+        rows = docs._rows
+        slots = np.asarray(indices)
+        # A full, strictly increasing selection can borrow even a masked or
+        # reversed view's physical row codes directly.
+        if not (
+            len(slots) == len(rows)
+            and len(slots)
+            and slots[0] == 0
+            and slots[-1] == len(rows) - 1
+            and np.all(slots[1:] > slots[:-1])
+        ):
+            rows = rows[slots]
+        index = segment.indexes[space]
+    else:
+        # Shadow scoring and scoped requests may pass a list of views.
+        segment = getattr(docs[indices[0]]["blocks"], "_segment", None)
+        index = indexes.get(space) if indexes else None
+        if segment is None:
+            if (
+                index is None
+                or isinstance(index, CompositeSpaceIndex)
+                or index.ids is None
+            ):
+                return None
+            if isinstance(index, DenseIndex) and index.ivf is not None:
+                # Legacy IDs stay in document order even when the matrix
+                # and inverse norms have been permuted together.
+                mapping = index.doc_to_pos
+                if index.doc_rows is not None:
+                    mapping = mapping[index.doc_rows]
+                by_id = dict(zip(index.ids, mapping, strict=True))
+            else:
+                by_id = {doc_id: pos for pos, doc_id in enumerate(index.ids)}
+            positions = np.fromiter(
+                (by_id.get(docs[i]["id"], -1) for i in indices),
+                np.int32,
+                count=len(indices),
+            )
+            if np.any(positions < 0):
+                return None
+            return ((index, slice(None), positions),)
+        if not isinstance(index, CompositeSpaceIndex):
+            index = segment.indexes[space]
+        rows = np.empty(len(indices), np.int32)
+        for pos, i in enumerate(indices):
+            blocks = docs[i]["blocks"]
+            owner = getattr(blocks, "_segment", None)
+            if owner is None:
+                return None
+            source = owner.indexes[space]
+            if isinstance(index, CompositeSpaceIndex):
+                if source is not index.base and source is not index.delta:
+                    return None
+                rows[pos] = blocks._row if source is index.base else ~blocks._row
+            elif source is index:
+                rows[pos] = blocks._row
+            else:
+                return None
+    if isinstance(index, CompositeSpaceIndex):
+        groups = tuple(index.groups(rows))
+        if sum(len(pos) for _, _, pos in groups) != len(rows):
+            raise KeyError(space)
+        return groups
+    positions = rows if index.doc_to_pos is None else index.doc_to_pos[rows]
+    if np.any(positions < 0):
+        raise KeyError(space)
+    return ((index, slice(None), positions),)
+
+
+def _span_rows(starts, lengths, capacity):
+    """Expand consecutive part ranges without an array of all offsets."""
+    ends = np.cumsum(lengths)
+    shifts = starts + lengths - ends
+    for start in range(0, int(ends[-1]), capacity):
+        rows = np.arange(start, min(start + capacity, ends[-1]))
+        owners = np.searchsorted(ends, rows, side="right")
+        rows += shifts[owners]
+        yield rows, owners
+
+
+def _dense_tiles(groups, matrices, capacity, *, centers=False):
+    """Yield virtual part addresses and, for multipart tiles, their owners.
+
+    Preserve global part order, including a document split across BLAS tiles.
+    A one-row gap separates the two physical matrices in the virtual address
+    space so a consecutive run can never straddle two allocations.
+    """
+    multipart = not centers and any(i.starts is not None for i, _, _ in groups)
+    if len(groups) == 1 and not multipart:
+        positions = groups[0][2]
+        for start in range(0, len(positions), capacity):
+            yield positions[start : start + capacity], None
+        return
+
+    n = sum(len(pos) for _, _, pos in groups)
+    if multipart:
+        rows = np.empty(capacity, np.int64)
+        owners = np.empty(capacity, np.int64)
+        used = 0
+    for start in range(0, n, capacity):
+        stop = min(n, start + capacity)
+        first = np.empty(stop - start, np.int64)
+        sizes = np.ones(stop - start, np.int32) if multipart else None
+        offset = 0
+        for (index, out, pos), matrix in zip(groups, matrices, strict=True):
+            if len(groups) == 1:
+                slots, positions = slice(None), pos[start:stop]
+            else:
+                bounds = np.asarray([start, stop], dtype=out.dtype)
+                left, right = np.searchsorted(out, bounds)
+                slots, positions = out[left:right] - start, pos[left:right]
+            if sizes is not None and index.starts is not None:
+                begins = index.starts[positions]
+                sizes[slots] = index.ends[positions] - begins
+            else:
+                begins = positions
+            first[slots] = begins + offset
+            offset += len(matrix) + 1
+        if sizes is None:
+            yield first, None
+            continue
+        # Fill the end of the previous tile before starting the next one.
+        for parts, docs in _span_rows(first, sizes, capacity):
+            cursor = 0
+            while cursor < len(parts):
+                count = min(capacity - used, len(parts) - cursor)
+                span = slice(cursor, cursor + count)
+                rows[used : used + count] = parts[span]
+                owners[used : used + count] = start + docs[span]
+                cursor += count
+                used += count
+                if used == capacity:
+                    yield rows, owners
+                    used = 0
+    if multipart and used:
+        yield rows[:used], owners[:used]
+
+
+def _gather_into(target, matrices, rows, cuts):
+    """Copy or upcast consecutive runs directly, bounding scattered gathers."""
+    boundary = len(matrices[0]) + 1
+    if len(cuts) <= 16:
+        start = 0
+        for stop in (*cuts, len(rows)):
+            src = int(rows[start])
+            matrix = matrices[0]
+            if src >= boundary:
+                matrix, src = matrices[1], src - boundary
+            target[start:stop] = matrix[src : src + stop - start]
+            start = stop
+        return
+    # Advanced indexing copies the selected rows even when assigning to an
+    # existing array. Limit each such allocation to about one MiB.
+    stride = max(1, (1 << 20) // matrices[0].strides[0])
+    for start in range(0, len(rows), stride):
+        span = slice(start, start + stride)
+        pos = rows[span]
+        if len(matrices) == 1:
+            target[span] = matrices[0][pos]
         else:
-            matrix, starts = dense_matrix(blocks)
-            matrix.flags.writeable = False
-            indexes[space] = DenseIndex(tuple(d["id"] for d in items), matrix, starts)
-            pos = 0
-            for d, b in zip(items, blocks, strict=True):
-                end = pos + len(b.rows)
-                b.rows = list(matrix[pos:end])
-                if len(b.rows) == 1:
-                    d["center"][space] = b.rows[0]
-                pos = end
-    return indexes
+            base = pos < boundary
+            target[span][base] = matrices[0][pos[base]]
+            target[span][~base] = matrices[1][pos[~base] - boundary]
 
 
-def sparse_scores(docs, ids, index, query):
-    # Postings store app-local IDs. Filter before accumulating any term weight.
-    scores = {}
-    for term, weight in query.items():
-        for doc, part, value in index.get(term, ()):
-            if doc in ids:
-                key = (ids[doc], part)
-                scores[key] = scores.get(key, 0.0) + weight * value
+def _dense_scores(groups, queries, *, centers=False, out=None):
+    # Identical tile shapes on either side of compaction preserve BLAS rounding.
+    matrices = [i.centers if centers else i.matrix for i, _, _ in groups]
+    norms = [i.center_inv_norms if centers else i.inv_norms for i, _, _ in groups]
+    queries = queries.astype(np.float32, copy=False)
+    n = sum(len(pos) for _, _, pos in groups)
+    width, count = queries.shape
+    # Keep the gather buffer small. Single-query BLAS needs a larger tile
+    # to preserve the reduction order for wide vectors.
+    buffer_bytes = (12 if count == 1 else 3 if out is not None else 6) << 20
+    capacity = min(TILE, max(1, buffer_bytes // (4 * width)))
+    result = np.empty((n, count), np.float32) if out is None else out
+    buffer = partial = None
+    written = 0
+    for rows, owners in _dense_tiles(groups, matrices, TILE, centers=centers):
+        if owners is None:
+            scores = result[written : written + len(rows)]
+        else:
+            if partial is None:
+                partial = np.empty((len(rows), count), np.float32)
+            scores = partial[: len(rows)]
+        size = min(capacity, len(rows))
+        for start in range(0, len(rows), size):
+            # Overlap the last sub-tile of a wide matrix. A short final
+            # matvec can otherwise switch to a different BLAS reduction.
+            start = min(start, len(rows) - size)
+            span = slice(start, start + size)
+            selected = rows[span]
+            cuts = np.flatnonzero(np.diff(selected) != 1) + 1
+            slab = None
+            if not len(cuts) and norms[0] is None:
+                src = int(selected[0])
+                matrix = matrices[0]
+                if src > len(matrix):
+                    src -= len(matrix) + 1
+                    matrix = matrices[1]
+                slab = matrix[src : src + size]
+            if slab is None or slab.ctypes.data % 16:
+                if buffer is None or len(buffer) < size:
+                    buffer = np.empty((size, width), np.float32)
+                slab = buffer[:size]
+                _gather_into(slab, matrices, selected, cuts)
+            np.matmul(slab, queries, out=scores[span])
+        if norms[0] is not None:
+            if len(norms) == 1:
+                scale = norms[0][rows]
+            else:
+                scale = np.empty(len(rows), np.float32)
+                _gather_into(scale, norms, rows, np.flatnonzero(np.diff(rows) != 1) + 1)
+            scores *= scale[:, None]
+        if owners is None:
+            written += len(rows)
+        else:
+            offsets = np.r_[0, np.flatnonzero(np.diff(owners)) + 1]
+            first, last = int(owners[0]), int(owners[-1]) + 1
+            if first < written:
+                np.maximum(scores[0], result[first], out=scores[0])
+            np.maximum.reduceat(scores, offsets, axis=0, out=result[first:last])
+            written = last
+    return result
+
+
+def sparse_scores(index, positions, batch, *, result=None, out=slice(None)):
+    if result is None:
+        result = np.empty((len(positions), len(batch)))
+    accum = np.empty(len(index.part_to_pos))
+    terms = index.unique_terms
+    chunk = 65536
+    for col, (query, _) in enumerate(batch):
+        accum.fill(0)
+        ids = np.fromiter(query, np.int64, len(query))
+        weights = np.fromiter(query.values(), np.float64, len(query))
+        locations = np.searchsorted(terms, ids)
+        hits = np.flatnonzero(locations < len(terms))
+        hits = hits[terms[locations[hits]] == ids[hits]]
+        # Keep query order for exact signed accumulation. Each posting list
+        # contains a part at most once, and the float64 product cannot overflow
+        # for finite float32 query and document weights.
+        for loc, weight in zip(locations[hits], weights[hits], strict=True):
+            first, last = index.post_indptr[loc : loc + 2]
+            for start in range(first, last, chunk):
+                span = slice(start, min(start + chunk, last))
+                parts = index.post_part_id[span]
+                values = index.post_values[span]
+                np.add.at(accum, parts, np.multiply(values, weight, dtype=np.float64))
+        # Every document has at least one part, so the reduced prefix can
+        # safely reuse the accumulator without clobbering unread parts.
+        if len(accum) != index.doc_count:
+            for start in range(0, index.doc_count, chunk):
+                stop = min(start + chunk, index.doc_count)
+                offsets = index.part_indptr[start : stop + 1]
+                values = accum[offsets[0] : offsets[-1]]
+                accum[start:stop] = np.maximum.reduceat(
+                    values, offsets[:-1] - offsets[0]
+                )
+        # Only eligible documents contribute to the merged score matrix.
+        for start in range(0, len(positions), chunk):
+            span = slice(start, start + chunk)
+            slots = span if isinstance(out, slice) else out[span]
+            result[slots, col] = accum[positions[span]]
+    return result
+
+
+def _sparse_block_scores(blocks, batch):
+    def dot(row, query):
+        return sum(weight * row.get(term, 0.0) for term, weight in query.items())
+
     return np.asarray(
-        [
-            max(scores.get((i, j), 0.0) for j in range(len(b.rows)))
-            for i, b in enumerate(docs)
-        ]
+        [[max(dot(row, q) for row in b.rows) for q, _ in batch] for b in blocks],
+        dtype=np.float64,
     )
+
+
+def _uniform_length(index, positions):
+    if index.uniform_length:
+        return index.uniform_length
+    parts = index.part_indptr[positions]
+    if np.any(index.part_indptr[positions + 1] != parts + 1):
+        return 0
+    lengths = index.row_indptr[parts + 1] - index.row_indptr[parts]
+    return int(lengths[0]) if np.all(lengths == lengths[0]) else 0
+
+
+def _token_scores(groups, n, batch):
+    # Choose the kernel from the eligible shapes. A previous version of a
+    # document may have made its physical index nonuniform.
+    lengths = {_uniform_length(index, pos) for index, _, pos in groups}
+    length = lengths.pop() if len(lengths) == 1 else 0
+    width = groups[0][0].tokens.shape[1]
+    if length and n * length * max(width, max(len(q) for q, _ in batch)) <= 1_000_000:
+        rows = np.empty((n, length, width), dtype=np.float32)
+        for index, out, positions in groups:
+            start = index.row_indptr[index.part_indptr[positions]]
+            tokens = start[:, None] + np.arange(length)
+            rows[out] = index.tokens[tokens]
+            if index.token_inv_norms is not None:
+                rows[out] *= index.token_inv_norms[tokens, None]
+        return np.column_stack(
+            [
+                (q @ rows.swapaxes(1, 2)).max(axis=2).sum(axis=1, dtype=np.float64)
+                for q, _ in batch
+            ]
+        )
+    result = np.full((n, len(batch)), -np.inf)
+    for index, out, positions in groups:
+        norms = index.token_inv_norms
+        slots = range(n) if len(groups) == 1 else out
+        for i, pos in zip(slots, positions, strict=True):
+            for part in range(index.part_indptr[pos], index.part_indptr[pos + 1]):
+                span = slice(index.row_indptr[part], index.row_indptr[part + 1])
+                inverse = norms[span] if norms is not None else None
+                for j, (q, _) in enumerate(batch):
+                    value = vectors.maxsim(q, index.tokens[span], inverse)
+                    result[i, j] = max(result[i, j], value)
+    return result
+
+
+def _merged_sparse_scores(groups, n, batch):
+    if len(groups) == 1:
+        index, _, positions = groups[0]
+        return sparse_scores(index, positions, batch)
+    result = np.empty((n, len(batch)))
+    for index, out, positions in groups:
+        sparse_scores(index, positions, batch, result=result, out=out)
+    return result
 
 
 def _matrix_scores(blocks, batch):
@@ -102,102 +1119,402 @@ def _matrix_scores(blocks, batch):
             [(q @ rows).max(axis=2).sum(axis=1, dtype=np.float64) for q, _ in batch]
         )
     return np.asarray(
-        [[max(maxsim(q, m) for m in b.rows) for q, _ in batch] for b in blocks]
+        [[max(vectors.maxsim(q, m) for m in b.rows) for q, _ in batch] for b in blocks]
+    )
+
+
+def _cone_baseline_30(sims):
+    """Exact capped linear quantile of the eligible, clamped dense scores."""
+    n, width = sims.shape
+    if n <= 16_384:
+        return np.minimum(0.78, np.quantile(sims, 0.30, axis=0))
+
+    rank = 0.30 * (n - 1)
+    lo, hi = int(rank), int(np.ceil(rank))
+    neighbors = np.empty((2, width), dtype=sims.dtype)
+    scale = np.float32(2047 / 0.785)
+    bins = np.empty(n, dtype=np.intp)
+    for i, col in enumerate(sims.T):
+        # Negative cosines have already been clipped to zero. This atom alone
+        # often covers both ranks, so skip building the histogram in that case.
+        if np.count_nonzero(col == 0) > hi:
+            neighbors[:, i] = 0
+            continue
+        np.multiply(col, scale, out=bins, casting="unsafe")
+        np.minimum(bins, 2047, out=bins)
+        counts = np.bincount(bins, minlength=2048).cumsum()
+        left, right = counts.searchsorted((lo, hi), side="right")
+        if left == 2047:  # Both neighbors exceed the cap.
+            neighbors[:, i] = 1
+            continue
+        mask = bins == left
+        if right != left:
+            mask |= bins == right
+        sub = col[mask]
+        offset = counts[left - 1] if left else 0
+        lower, upper = lo - offset, hi - offset
+        sub.partition((lower, upper))
+        neighbors[:, i] = sub[lower], sub[upper]
+        del sub, mask
+    # Interpolate just the adjacent order statistics with NumPy's own rounding
+    # and dtype promotion, including the float32 path on newer NumPy versions.
+    return np.minimum(0.78, np.quantile(neighbors, rank - lo, axis=0))
+
+
+def _pool_tiles(sims, kind, pool, *args, baseline=None, score_range=None):
+    """Apply independent row reductions once the global cone is known."""
+    n = len(sims)
+    if kind == "dense" and n >= 8:
+        base = _cone_baseline_30(sims) if baseline is None else baseline
+        denom = np.maximum(1e-6, 1.0 - base)
+        if base.dtype == sims.dtype and not base.any():
+            base = None
+    else:
+        base = None
+
+    # Limit each worker's largest double-precision array to one MiB.
+    step = min(TILE, (1 << 20) // (8 * sims.shape[1]))
+
+    def reduce_range(first, last):
+        if score_range is not None:
+            score_range(first, last)
+        for start in range(first, last, step):
+            span = slice(start, min(last, start + step))
+            unit = sims[span]
+            if base is None:
+                pool(span, unit, unit, *args)
+            else:
+                adjusted = unit - base
+                np.maximum(adjusted, 0, out=adjusted)
+                adjusted /= denom
+                pool(span, unit, adjusted, *args)
+
+    if sims.size < 1_048_576 and score_range is None:
+        reduce_range(0, n)
+        return
+    # NumPy releases the GIL during exp and sum. Keep complete rows on one
+    # worker, with disjoint output slices and a bounded number of live tiles.
+    workers = 4 if sims.shape[1] <= 16 else 3
+    chunk = ((n + TILE * workers - 1) // (TILE * workers)) * TILE
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        jobs = [
+            executor.submit(reduce_range, i, min(i + chunk, n))
+            for i in range(0, n, chunk)
+        ]
+        for job in jobs:
+            job.result()
+
+
+def _probe_lists(ivf, refs, depth):
+    """Union nearest lists per reference, plus a fixed discovery reserve."""
+    k = len(ivf.centroids)
+    selected = np.zeros(k, dtype=bool)
+    selected[np.linspace(0, k - 1, min(k, max(8, k // 32)), dtype=np.int32)] = True
+    empty = np.diff(ivf.list_indptr) == 0
+    positive = [v for v, w in refs if w > 0]
+    negative = [v for v, w in refs if w < 0]
+    for references, count in (
+        (positive, depth),
+        (negative, min(k, max(12, depth // 2))),
+    ):
+        if not references:
+            continue
+        # Tile even very long dislike histories. Preserve the maximum across
+        # tiles for the negatives-only search for a distant neighborhood.
+        farthest = np.full(k, -np.inf, np.float32) if not positive else None
+        for start in range(0, len(references), 32):
+            queries = np.stack(references[start : start + 32])
+            affinity = queries @ ivf.centroids.T
+            # Empty lists can tie a populated list on duplicate vectors.
+            affinity[:, empty] = -np.inf
+            best = np.argpartition(-affinity, count - 1, axis=1)[:, :count]
+            selected[best] = True
+            if farthest is not None:
+                np.maximum(farthest, affinity.max(axis=0), out=farthest)
+        if farthest is not None:
+            farthest[empty] = np.inf
+            selected[np.argpartition(farthest, depth - 1)[:depth]] = True
+    return selected
+
+
+def _ivf_signal(docs, indices, space, refs, budget):
+    """Score selected base slabs and every eligible delta row, in physical order."""
+    segment = getattr(docs, "_segment", None)
+    if segment is None:
+        return None
+    index = segment.indexes[space]
+    composite = isinstance(index, CompositeSpaceIndex)
+    base = index.base if composite else index
+    if not isinstance(base, DenseIndex) or base.ivf is None:
+        return None
+    ivf = base.ivf
+    m = len(ivf.pos_to_doc_row)
+    n = len(indices)
+    # Small, explicitly enabled indexes would otherwise never be searchable.
+    floor = min(16_384, m // 8)
+    target = min(n, max(min(4096, m // 4), budget * 32))
+    if n <= max(floor, ivf.ivf_min_docs // 8, target) or not any(w for _, w in refs):
+        return None
+
+    rows = docs._rows if n == len(docs) else docs._rows[indices]
+    # Row codes are signed in a composite catalog. Negative codes address
+    # slots at the end of this inverse, disjoint from the base's row range.
+    assert base.doc_to_pos is not None
+    width = len(base.doc_to_pos)
+    inverse = None
+    if composite or not docs.is_public_full or len(docs) != width:
+        extra = segment.delta.n if composite and segment.delta is not None else 0
+        inverse = np.full(width + extra, -1, dtype=np.int32)
+        inverse[rows] = indices
+
+    delta_slots = np.flatnonzero(rows < 0) if composite else ()
+    k = len(ivf.centroids)
+    depth = min(k, max(24, (8 * k + 99) // 100))
+    sizes = np.diff(ivf.list_indptr)
+    while True:
+        if depth == k:
+            return None
+        lists = _probe_lists(ivf, refs, depth)
+        positions = np.flatnonzero(np.repeat(lists, sizes)).astype(np.int32)
+        slots = ivf.pos_to_doc_row[positions]
+        if inverse is not None:
+            slots = inverse[slots]
+            valid = slots >= 0
+            positions, slots = positions[valid], slots[valid]
+        if len(slots) + len(delta_slots) >= target:
+            break
+        depth = min(k, 2 * depth)
+    if len(slots) + len(delta_slots) == n or not len(slots):
+        return None
+
+    # The calibration sample spans document order, independent of the
+    # chosen lists. Replace a very selective sketch with eligible quantiles.
+    sketch_pos = ivf.sketch_pos
+    if inverse is not None:
+        sketch_pos = sketch_pos[inverse[ivf.pos_to_doc_row[sketch_pos]] >= 0]
+    if len(sketch_pos) < 128 or len(delta_slots):
+        sample = indices[np.linspace(0, n - 1, min(n, 4096), dtype=np.int32)]
+        sketch = _index_rows(docs, sample, space, segment.indexes)
+    else:
+        sketch = ((base, slice(None), sketch_pos),)
+
+    if len(delta_slots):
+        delta = index.delta
+        local = ~rows[delta_slots]
+        if delta.doc_to_pos is not None:
+            local = delta.doc_to_pos[local]
+        split = len(slots)
+        slots = np.concatenate((slots, indices[delta_slots]))
+        groups = (
+            (base, np.arange(split, dtype=np.int32), positions),
+            (delta, np.arange(split, len(slots), dtype=np.int32), local),
+        )
+    else:
+        groups = ((base, slice(None), positions),)
+    signal = _score_groups(docs, slots, space, refs, groups, sketch)
+    # fuse and evidence require sorted request indices. Keep the much
+    # larger vector reads contiguous and reorder only the scalar outputs.
+    offsets = np.full(len(docs), -1, np.int32)
+    offsets[slots] = np.arange(len(slots), dtype=np.int32)
+    present = offsets >= 0
+    ordered = np.flatnonzero(present).astype(np.int32)
+    order = offsets[ordered]
+    if n == len(docs):
+        skipped = ~present
+    else:
+        skipped = np.zeros(len(docs), dtype=bool)
+        skipped[indices] = ~present[indices]
+    return Signal(
+        "dense",
+        ordered,
+        signal.raw[order],
+        signal.similarity[order],
+        signal.positive[order],
+        signal.negative[order],
+        skipped,
+        signal.probe_units,
     )
 
 
 def score(docs, indices, space, refs, indexes):
-    kind = docs[indices[0]]["blocks"][space].kind
+    groups = _index_rows(docs, indices, space, indexes)
+    return _score_groups(docs, indices, space, refs, groups)
+
+
+def _score_groups(docs, indices, space, refs, groups, sketch=None):
     n = len(indices)
     raw = np.full(n, -np.inf)
     strongest = np.zeros(n)
-    index = indexes.get(space) if indexes else None
-    if (
-        isinstance(index, DenseIndex)
-        and len(indices) == len(index.ids)
-        and index.ids == tuple(docs[i]["id"] for i in indices)
-    ):
-        # Only reuse a full matrix when every row is currently authorized.
-        parts, starts = index.matrix, index.starts
+    if groups:
+        kind = groups[0][0].kind
     else:
         blocks = [docs[i]["blocks"][space] for i in indices]
+        kind = blocks[0].kind
         if kind == "dense":
             parts, starts = dense_matrix(blocks)
-        elif kind == "sparse":
-            ids = {docs[i]["id"]: j for j, i in enumerate(indices)}
 
-    def _sims(batch):
-        nonlocal raw, strongest
+    def dense_units(sims, span):
+        np.maximum(raw[span], sims.max(axis=1), out=raw[span])
+        np.clip(raw[span], 0.0, 1.0, out=strongest[span])
+        return np.clip(sims, 0.0, 1.0, out=sims)
+
+    def similarities(batch):
         if kind == "dense":
-            sims = parts @ np.stack([v for v, _ in batch]).T
-            if starts is not None:
-                sims = np.maximum.reduceat(sims, starts, axis=0)
+            queries = np.stack([v for v, _ in batch]).T
+            if groups:
+                sims = _dense_scores(groups, queries)
+            else:
+                sims = parts @ queries
+                if starts is not None:
+                    sims = np.maximum.reduceat(sims, starts, axis=0)
         elif kind == "sparse":
-            sims = np.column_stack(
-                [sparse_scores(blocks, ids, indexes[space], v) for v, _ in batch]
+            sims = (
+                _merged_sparse_scores(groups, n, batch)
+                if groups
+                else _sparse_block_scores(blocks, batch)
             )
+        elif groups:
+            sims = _token_scores(groups, n, batch)
         else:
             sims = _matrix_scores(blocks, batch)
-        raw = np.maximum(raw, sims.max(axis=1))
-        sims = np.maximum(sims, 0.0)
+        # Keep raw evidence before saturation. The negative gate, in contrast,
+        # compares unit similarities before the dense cone adjustment.
+        if kind == "dense":
+            return dense_units(sims, slice(None))
+        np.maximum(raw, sims.max(axis=1), out=raw)
+        np.maximum(sims, 0.0, out=sims)
         if kind == "sparse":
-            sims = sims / (1 + sims)
+            for i in range(0, n, TILE):
+                part = sims[i : i + TILE]
+                part /= 1 + part
         elif kind == "multivector":
-            sims = sims / np.array([len(v) for v, _ in batch])
+            sims /= np.array([len(v) for v, _ in batch])
         np.minimum(sims, 1.0, out=sims)
-        strongest = np.maximum(strongest, sims.max(axis=1))
-        if kind == "dense" and n >= 8:
-            # Remove shared anisotropic cone offset using only currently eligible items.
-            base = np.minimum(0.78, np.quantile(sims, 0.30, axis=0))
-            adj = np.maximum(0.0, sims - base) / np.maximum(1e-6, 1.0 - base)
+        np.maximum(strongest, sims.max(axis=1), out=strongest)
+        return sims
+
+    probe_units = None
+
+    def pool_batch(batch, pool, *args):
+        nonlocal probe_units
+        baseline = None
+        if sketch is not None:
+            queries = np.stack([v for v, _ in batch]).T
+            sample = _dense_scores(sketch, queries)
+            baseline = _cone_baseline_30(np.clip(sample, 0.0, 1.0, out=sample))
+        score_range = None
+        if sketch is not None and len(groups) == 1 and n >= 4 * TILE and len(batch) > 1:
+            # With the global sketch already scored, the same workers can
+            # multiply and pool disjoint, list-ordered rows in a single pass.
+            index, _, positions = groups[0]
+            # Short batches benefit from contiguous columns for the repeated
+            # per-interest operations. Keep longer row reductions contiguous.
+            sims = np.empty(
+                (n, len(batch)), np.float32, order="F" if len(batch) < 8 else "C"
+            )
+
+            def score_range(first, last):
+                span = slice(first, last)
+                tile = ((index, slice(None), positions[span]),)
+                _dense_scores(tile, queries, out=sims[span])
+                dense_units(sims[span], span)
         else:
-            adj = sims
-        return sims, adj
+            sims = similarities(batch)
+        # Reuse this batch to screen interest matches during shortlisting.
+        # Never retain an unbounded score matrix or additional vector rows.
+        if (
+            sketch is not None
+            and pool is pool_positive
+            and not multiple
+            and len(batch) > 1
+            and sims.nbytes <= 16 << 20
+        ):
+            probe_units = indices, sims
+        _pool_tiles(sims, kind, pool, *args, baseline=baseline, score_range=score_range)
 
     pos_refs = [r for r in refs if r[1] > 0]
     neg_refs = [r for r in refs if r[1] < 0]
-    tau = 0.06
-    best = np.zeros(n)
-    pos_raw_max = np.zeros(n)
-    pmax = np.full(n, -np.inf)
-    gate_sum = np.zeros(n)
-    gate_val = np.zeros(n)
+    positive = np.zeros(n)
+    penalty = np.zeros(n)
+    multiple = len(pos_refs) > 32
+    if multiple or neg_refs:
+        pmax = np.full(n, -np.inf)
+    if multiple:
+        gate_sum = np.zeros(n)
+        gate_val = np.zeros(n)
+
+    def pool_positive(span, unit, adj, pw, unit_weights, final):
+        if len(pos_refs) == 1 and unit_weights:
+            # A single unit-weight reference has gate and mass equal to 1.
+            peak = adj[:, 0].astype(np.float64, copy=False)
+            if neg_refs:
+                pmax[span] = peak
+            positive[span] = 0.6 * peak + 0.4 * peak
+            return
+        peak = (
+            strongest[span]
+            if unit is adj and not multiple
+            else adj.max(axis=1).astype(np.float64, copy=False)
+        )
+        best = (
+            peak
+            if unit_weights
+            else (adj * pw).max(axis=1).astype(np.float64, copy=False)
+        )
+        if multiple:
+            peak = np.maximum(peak, pmax[span])
+            rescale = np.exp((pmax[span] - peak) / 0.06)
+        if multiple or neg_refs:
+            pmax[span] = peak
+        # Only a tile of the log-sum-exp and weighted scores is float64.
+        gates = adj - peak[:, None]
+        gates /= 0.06
+        np.exp(gates, out=gates)
+        if not unit_weights:
+            gates *= pw
+        mass = gates.sum(axis=1)
+        gates *= adj
+        value = gates.sum(axis=1)
+        if multiple:
+            best = np.maximum(best, positive[span])
+            mass += gate_sum[span] * rescale
+            value += gate_val[span] * rescale
+            if not final:
+                positive[span], gate_sum[span], gate_val[span] = best, mass, value
+                return
+        positive[span] = 0.6 * best + 0.4 * value / np.maximum(1.0, mass)
+
     for start in range(0, len(pos_refs), 32):
         batch = pos_refs[start : start + 32]
         pw = np.asarray([w for _, w in batch])
-        raw_s, adj_s = _sims(batch)
-        pos_raw_max = np.maximum(pos_raw_max, raw_s.max(axis=1))
-        best = np.maximum(best, (adj_s * pw).max(axis=1))
-        bmax = adj_s.max(axis=1)
-        new_max = np.maximum(pmax, bmax)
-        rescale = np.where(np.isfinite(pmax), np.exp((pmax - new_max) / tau), 0.0)
-        gates = np.exp((adj_s - new_max[:, None]) / tau) * pw
-        gate_sum = gate_sum * rescale + gates.sum(axis=1)
-        gate_val = gate_val * rescale + (gates * adj_s).sum(axis=1)
-        pmax = new_max
-    positive = (
-        0.6 * best + 0.4 * gate_val / np.maximum(1.0, gate_sum)
-        if pos_refs
-        else np.zeros(n)
-    )
+        unit_weights = np.all(pw == 1)
+        pool_batch(
+            batch,
+            pool_positive,
+            pw,
+            unit_weights,
+            start + 32 >= len(pos_refs),
+        )
 
-    penalty = np.zeros(n)
-    neg_adj_max = np.zeros(n)
+    if pos_refs and neg_refs:
+        pos_raw_max = strongest.copy()
+        neg_adj_max = np.zeros(n)
+
+    def pool_negative(span, unit, adj, nw):
+        if pos_refs:
+            np.maximum(neg_adj_max[span], adj.max(axis=1), out=neg_adj_max[span])
+            # Attenuate collateral overlap when an item matches a positive
+            # hobby much more strongly.
+            excess = np.maximum(0.0, adj - 0.5 * np.maximum(0.0, pmax[span, None]))
+            adj = np.where(unit >= pos_raw_max[span, None], adj, adj * excess)
+        np.minimum(penalty[span], (adj * nw).min(axis=1), out=penalty[span])
+
     for start in range(0, len(neg_refs), 32):
         batch = neg_refs[start : start + 32]
         nw = np.asarray([w for _, w in batch])
-        raw_s, adj_s = _sims(batch)
-        neg_adj_max = np.maximum(neg_adj_max, adj_s.max(axis=1))
-        if pos_refs:
-            # Attenuate collateral overlap when an item matches a positive hobby much more strongly.
-            excess = np.maximum(0.0, adj_s - 0.5 * np.maximum(0.0, pmax[:, None]))
-            eff_s = np.where(raw_s >= pos_raw_max[:, None], adj_s, adj_s * excess)
-        else:
-            eff_s = adj_s
-        penalty = np.minimum(penalty, (eff_s * nw).min(axis=1))
+        pool_batch(batch, pool_negative, nw)
     if pos_refs and neg_refs:
-        # An item closer to an explicit dislike than to any positive hobby loses positive rescue as neg -> 1.
-        positive = np.where(neg_adj_max > pmax, positive * (1.0 - neg_adj_max), positive)
+        np.multiply(positive, 1.0 - neg_adj_max, out=positive, where=neg_adj_max > pmax)
 
     return Signal(
         kind,
@@ -206,10 +1523,44 @@ def score(docs, indices, space, refs, indexes):
         strongest,
         positive,
         penalty,
+        probe_units=probe_units,
     )
 
 
+def _top_k_stable(order, values, k):
+    """Highest k by score, settling threshold ties in the supplied order."""
+    if k <= 0:
+        return order[:0]
+    if len(order) <= k:
+        return order[np.argsort(-values, kind="stable")]
+    split = len(order) - k
+    if np.all(values == values[0]):
+        return order[:k]
+    threshold = np.partition(values, split)[split]
+    above = np.flatnonzero(values > threshold)
+    need = k - len(above)
+    tied = np.flatnonzero(values == threshold)[:need]
+    if not len(above):
+        return order[tied]
+    return order[
+        np.concatenate((above[np.argsort(-values[above], kind="stable")], tied))
+    ]
+
+
 def fuse(n, signals, weights):
+    if len(signals) == 1:
+        name, signal = next(iter(signals.items()))
+        # rank_scores supplies a sorted subset of eligible positions.
+        if not weights or weights[name] == 1:
+            total = signal.score
+            np.clip(total, -1.0, 1.0, out=total)
+            if len(signal.indices) == n:
+                return total, np.ones(n, dtype=bool)
+            scores = np.zeros(n)
+            matched = np.zeros(n, dtype=bool)
+            scores[signal.indices] = total
+            matched[signal.indices] = True
+            return scores, matched
     sums = np.zeros(n)
     mass = np.zeros(n)
     for space, signal in signals.items():
@@ -224,48 +1575,67 @@ def rank_scores(
 ):
     """Return scores, reranked indices and compact evidence for the selected pool."""
     signals = {}
+    cheap = {}
     late = {}
-    for space, queries in sorted(refs.items()):
-        if not queries or options.space_weights and space not in options.space_weights:
-            continue
-        if reuse and space in reuse:
-            signals[space] = reuse[space]
-            continue
-        indices = [i for i, d in enumerate(docs) if space in d["blocks"]]
-        if not indices:
-            continue
-        if docs[indices[0]]["blocks"][space].kind == "multivector":
-            late[space] = indices
-        else:
-            signals[space] = score(docs, indices, space, queries, indexes)
     n = len(docs)
     weights = options.space_weights
-    candidates = order
+    for space, queries in sorted(refs.items()):
+        if not queries or weights and space not in weights:
+            continue
+        indices, kind = _space_rows(docs, space)
+        if not len(indices):
+            continue
+        if kind == "multivector":
+            late[space] = indices
+        else:
+            cheap[space] = indices, kind
+
+    # With multiple cheap channels every row from another channel is a
+    # potential contender. Omitting its dense weight (especially a dislike)
+    # would silently renormalize the other channels. Preserve per-row fusion.
+    probe = options.retrieval_mode == "cascade" and len(cheap) == 1
+    for space, (indices, kind) in cheap.items():
+        prior = reuse.get(space) if reuse else None
+        if prior is not None and (prior.skipped is None or probe and not late):
+            signals[space] = prior
+            continue
+        sampled = None
+        if probe and kind == "dense" and not reuse:
+            sampled = _ivf_signal(docs, indices, space, refs[space], budget)
+        signals[space] = sampled or score(docs, indices, space, refs[space], indexes)
+
+    if isinstance(order, Future):
+        order = order.result()
     cascade = late and signals and options.retrieval_mode == "cascade" and n > budget
+    skipped = next(iter(signals.values())).skipped if len(signals) == 1 else None
+    if skipped is not None:
+        # Never let a neutral default from an unprobed list win over a
+        # measured negative score. Keep rows genuinely missing this space.
+        order = order[np.flatnonzero(~skipped[order])]
+    candidates = order
     if cascade:
         initial, matched = fuse(n, signals, weights)
         keep = np.zeros(n, dtype=bool)
         prelim = initial + adjust
-        keep[order[np.argsort(-prelim[order], kind="stable")[:budget]]] = True
+        keep[_top_k_stable(order, prelim[order], budget)] = True
         keep[shortlist(order, prelim)] = True
         for channel in signals.values():
             local = np.full(n, -np.inf)
             local[channel.indices] = channel.score
             keep[
-                order[
-                    np.argsort(-local[order], kind="stable")[
-                        : min(budget, len(channel.indices))
-                    ]
-                ]
+                _top_k_stable(order, local[order], min(budget, len(channel.indices)))
             ] = True
         for indices in late.values():
             # An item with no cheaper comparable signal needs direct MaxSim.
-            keep[indices] |= ~matched[indices]
+            direct = ~matched[indices]
+            if skipped is not None:
+                direct &= ~skipped[indices]
+            keep[indices] |= direct
         candidates = order[keep[order]]
     for space, indices in late.items():
         if cascade:
-            indices = [i for i in indices if keep[i]]
-        if indices:
+            indices = indices[keep[indices]]
+        if len(indices):
             signals[space] = score(docs, indices, space, refs[space], indexes)
     scores = fuse(n, signals, weights)[0] + adjust if signals else adjust
     return scores, candidates, signals
@@ -287,25 +1657,28 @@ def evidence(indices, signals):
     return result
 
 
-def _matrix_proposals(docs, refs, budget, order):
+def _matrix_proposals(docs, refs, budget, order, indexes):
     """Use pooled rows to propose late-interaction matches beyond the cheap lists."""
-    from .vectors import Block, center
-
     for space, queries in refs.items():
-        indices = [i for i, d in enumerate(docs) if space in d["blocks"]]
-        if not indices or docs[indices[0]]["blocks"][space].kind != "multivector":
+        indices, kind = _space_rows(docs, space)
+        if not len(indices) or kind != "multivector":
             continue
-        rows = np.stack([docs[i]["center"][space] for i in indices])
+        groups = _index_rows(docs, indices, space, indexes)
+        if not groups:
+            rows = np.stack([docs[i]["center"][space] for i in indices])
         affinity = np.zeros(len(indices))
         for query, weight in queries:
             if weight > 0:
-                pooled = center(Block("multivector", [query]))
-                np.maximum(affinity, weight * (rows @ pooled), out=affinity)
+                pooled = vectors.center(vectors.Block("multivector", [query]))
+                scores = (
+                    _dense_scores(groups, pooled[:, None], centers=True)[:, 0]
+                    if groups
+                    else rows @ pooled
+                )
+                np.maximum(affinity, weight * scores, out=affinity)
         local = np.full(len(docs), -np.inf)
         local[indices] = affinity
-        yield from order[
-            np.argsort(-local[order], kind="stable")[: min(len(indices), budget)]
-        ]
+        yield from _top_k_stable(order, local[order], min(len(indices), budget))
 
 
 def expand(
@@ -319,7 +1692,7 @@ def expand(
     base = set(dense_ids)
     if refs.keys() - signals.keys():
         if options.retrieval_mode == "cascade" and len(docs) > budget:
-            base.update(_matrix_proposals(docs, refs, depth, order))
+            base.update(_matrix_proposals(docs, refs, depth, order, indexes))
         # Force the dense baseline and the independent proposals into MaxSim.
         _, _, channels = rank_scores(
             docs,
@@ -340,8 +1713,6 @@ def expand(
             continue
         local = np.full(len(docs), -np.inf)
         local[channel.indices] = channel.score
-        best = order[
-            np.argsort(-local[order], kind="stable")[: min(depth, len(channel.indices))]
-        ]
+        best = _top_k_stable(order, local[order], min(depth, len(channel.indices)))
         keep[best] = True
     return order[keep[order]]

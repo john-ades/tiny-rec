@@ -68,20 +68,19 @@ def incumbent(db, scope, version, test):
             )
         }
         default = incumbent(db, scope, meta["shared_version"], test)
-    with ranking._workspace_lock:
-        ws = ranking._serving_workspace(model["model"])
-        serializer = spec.get("serializer", 1)
-        for i, r in enumerate(test):
-            if r.actor in use and spec["spaces"].keys() & r.candidate["signals"].keys():
-                default[i] = signals.predict(
-                    ws,
-                    r.actor,
-                    r.shared,
-                    r.candidate,
-                    spec["spaces"],
-                    personal=spec["personal"],
-                    serializer=serializer,
-                )
+    ws = ranking._get_thread_workspace(model["model"])
+    serializer = spec.get("serializer", 1)
+    for i, r in enumerate(test):
+        if r.actor in use and spec["spaces"].keys() & r.candidate["signals"].keys():
+            default[i] = signals.predict(
+                ws,
+                r.actor,
+                r.shared,
+                r.candidate,
+                spec["spaces"],
+                personal=spec["personal"],
+                serializer=serializer,
+            )
     return default
 
 

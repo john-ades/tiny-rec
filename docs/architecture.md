@@ -6,7 +6,7 @@ This document details the internal architecture, module boundaries, dataflow, tr
 
 ## 1. Architectural Overview
 
-Tiny Rec is designed as a **stateful personalization and experimentation sidecar** (or embedded in-process engine) for trusted application backends. Rather than bundling heavy neural encoders or distributed coordination services (Redis, Kafka, external vector databases), Tiny Rec unifies the vector catalog, user preference state, impression ledger, propensity audit log, and model registry inside **one transactional SQLite database in Write-Ahead Logging (`WAL`) mode**.
+Tiny Rec is designed as a **stateful personalization and experimentation sidecar** (or embedded in-process engine) for trusted application backends. Rather than bundling heavy neural encoders or distributed coordination services (Redis, Kafka, external vector databases), Tiny Rec unifies the vector catalog, user preference state, impression ledger, propensity audit log, and model registry inside **one transactional SQLite database in Write-Ahead Logging (`WAL`) mode** per shard—scaling vertically to $10^6+$ items per shard in `< 1 GiB` RAM, concurrently across CPU cores via lock-free WAL snapshots, and horizontally across shared-nothing tenant/cohort shards behind stateless L7 HTTP routing.
 
 ```mermaid
 flowchart TD
@@ -76,25 +76,25 @@ flowchart TD
 | Module | Lines | Primary Responsibility |
 | --- | ---: | --- |
 | [`__init__.py`](../src/tiny_rec/__init__.py) | 18 | Package version (`1.0.0`) and lazy public exports (`create_app`, `Engine`, `Failure`). |
-| [`api.py`](../src/tiny_rec/api.py) | 227 | FastAPI server, bearer scope authentication, streaming payload-size enforcement (`16 MiB`), finite-JSON + Draft 2020-12 OpenAPI validation, threadpool execution, and `BEGIN IMMEDIATE` transaction wrapping with `503` lock backpressure. |
+| [`api.py`](../src/tiny_rec/api.py) | 241 | FastAPI server, bearer scope authentication, streaming payload-size enforcement (`16 MiB`), finite-JSON + Draft 2020-12 OpenAPI validation, lock-free threadpool recommendation dispatch (`recommend_concurrent`), and `503` lock backpressure. |
 | [`openapi.yaml`](../src/tiny_rec/openapi.yaml) | 685 | Authoritative OpenAPI 3.1 contract loaded at runtime to validate every `/v1/*` request and served at `/openapi.json`. |
-| [`cli.py`](../src/tiny_rec/cli.py) | 314 | `tiny-rec` command-line interface covering all 12 serving, inspection, coverage, learning, rollout, migration, and pruning subcommands. |
-| [`store.py`](../src/tiny_rec/store.py) | 132 | SQLite connection factory (`WAL`, `foreign_keys=ON`, `busy_timeout=30000`, `synchronous=NORMAL`), canonical JSON serialization (`allow_nan=False`), transparent `zlib` audit decompression, SHA-256 digests, and idempotent schema initialization. |
-| [`engine.py`](../src/tiny_rec/engine.py) | 843 | Document revisioning and tombstones, generation-cached catalogs, policy validation, two-timescale profile compression (`_compress_positives`), reversible event state machines (`_preference`, `_outcome`, `_observe`), idempotent recommendation replay, and hourly delivery counters. |
-| [`vectors.py`](../src/tiny_rec/vectors.py) | 219 | App-scoped embedding space registry, overflow-safe float64-to-float32 L2 normalization, compact binary blob codec, legacy 384-d space isolation (`__tiny_rec_legacy_384__`), symmetric part centers, and tiled `128 × 512` ColBERT MaxSim. |
-| [`retrieval.py`](../src/tiny_rec/retrieval.py) | 347 | Contiguous `DenseIndex` matrices, sparse inverted posting lists, 30th-percentile anisotropic cone calibration, temperature-gated ($\tau = 0.06$) multi-interest pooling, asymmetric negative attenuation, two-stage cascade shortlisting, and adaptive multi-space candidate expansion. |
-| [`routing.py`](../src/tiny_rec/routing.py) | 75 | Surface strategy resolution (`dense`, `weighted`, `blend`, `fallback`, `cold`), automatic `adaptive_state` registration on new unweighted surfaces, and post-selection `shadow_signals` measurement on up to 64 selected slots. |
-| [`feed.py`](../src/tiny_rec/feed.py) | 447 | `Settings` and `Selection` dataclasses, greedy cosine leader clustering (`spaces-cosine-v2`), compressed `feed_inventories` persistence, deterministic experiment hashing, candidate metadata/novelty annotation, plausible-rival slot masks (`_plausible_mask`), and pairwise slate similarity tracking. |
-| [`ranking.py`](../src/tiny_rec/ranking.py) | 561 | Shortlist construction (per-interest representatives, discovery reservations, cluster leaders), sequential slot drawing (`_epsilon_draw`, VW `--ccb_explore_adf`, or VW signal utility), MMR discovery penalties, thread-safe cached VW `Workspace` execution, and multi-pass L2-regularized CCB training. |
+| [`cli.py`](../src/tiny_rec/cli.py) | 342 | `tiny-rec` command-line interface covering all 12 subcommands plus `--vector-dtype` and `--ivf-min-docs` serving options. |
+| [`store.py`](../src/tiny_rec/store.py) | 141 | Weakref-capable SQLite `Connection` factory (`WAL`, `foreign_keys=ON`, `busy_timeout=30000`, `synchronous=NORMAL`), canonical JSON serialization (`allow_nan=False`), transparent `zlib` audit decompression, SHA-256 digests, and 24-table idempotent schema initialization. |
+| [`engine.py`](../src/tiny_rec/engine.py) | 1,939 | Columnar `CatalogSegment` & `Base + Delta` incremental `Catalog` (`catalog_changes`, `SAVEPOINT`-safe private snapshots, flyweight `DocView`/`CatalogDocSequence` views), two-phase optimistic `recommend_concurrent` (`_watermarks`), two-timescale profile compression (`_compress_positives`), and reversible event state machines. |
+| [`vectors.py`](../src/tiny_rec/vectors.py) | 250 | App-scoped embedding space registry, overflow-safe float64-to-float32 L2 normalization, compact binary blob codec, zero-copy `buffer_rows` streaming decoder, legacy 384-d space isolation (`__tiny_rec_legacy_384__`), symmetric part centers, and `<f2 + inv_norm`-aware tiled `128 × 512` ColBERT MaxSim. |
+| [`retrieval.py`](../src/tiny_rec/retrieval.py) | 1,718 | Columnar `DenseIndex`, CSR/CSC `SparseIndex`, CSR `MultivectorIndex`, `CompositeSpaceIndex`, in-place cycle-permuted `SphericalIVF` (`IVF-Flat`), `8,192`-row L2-tiled `float16 → float32` BLAS scoring, exact `O(N)` 2048-bin histogram cone calibration, parallel `_pool_tiles` temperature-gated ($\tau = 0.06$) pooling, tie-exact `_top_k_stable`, and two-stage cascade/adaptive expansion. |
+| [`routing.py`](../src/tiny_rec/routing.py) | 86 | `O(1)` columnar surface strategy resolution (`dense`, `weighted`, `blend`, `fallback`, `cold`), automatic `adaptive_state` registration on new unweighted surfaces, and post-selection `shadow_signals` measurement on up to 64 selected slots. |
+| [`feed.py`](../src/tiny_rec/feed.py) | 1,089 | `Settings` and `Selection` dataclasses, `B = 512` blocked `SGEMM` leader clustering (`spaces-cosine-v2` with ULP-borderline replay), `InventoryPlan` & `DeltaGroupMap` (`~101 B` hide-delta `feed_inventories`), deterministic experiment hashing, candidate novelty annotation, and plausible-rival slot masks (`_plausible_mask`). |
+| [`ranking.py`](../src/tiny_rec/ranking.py) | 994 | Tie-exact `O(N)` vectorized `_shortlist` (per-interest representatives, discovery reservations, cluster leaders, IVF contender screening), sequential slot drawing (`_epsilon_draw`, VW `--ccb_explore_adf`, or VW signal utility), MMR discovery penalties, thread-local VW `Workspace` caching (`_get_thread_workspace`), and multi-pass L2 CCB training. |
 | [`signals.py`](../src/tiny_rec/signals.py) | 203 | Supervised VW logistic action prediction (`signals` and `personal` modes), residual `prior` anchoring, cross-space concordance features, hierarchical `PERSONAL_SCALE = 0.22` reader crosses, and Linear-PAL `|b` display-position debiasing (`serializer = 2`). |
 | [`learning.py`](../src/tiny_rec/learning.py) | 602 | Leak-free 10-second `as-of` visit feature snapshots (`visit-at-10s-v1`), unified cross-surface objective acquisition resolution (`objective_facts`, `acquisitions`), merged telemetry coverage intervals, and median-actor-weighted scikit-learn L2 Logistic Regression. |
 | [`bandit.py`](../src/tiny_rec/bandit.py) | 233 | Closed-window impression-to-outcome attribution (`_rewards`) and versioned VW model training, listing, promotion, and parent rollback. |
-| [`validation.py`](../src/tiny_rec/validation.py) | 233 | Strict temporal cutoff splitting (`np.nextafter`), as-of label reconstruction, leave-one-space-out ablation screening, actor-cluster bootstrap gates, cohort non-regression checks, and freshly-fitted shared baseline screening for personal challengers. |
+| [`validation.py`](../src/tiny_rec/validation.py) | 232 | Strict temporal cutoff splitting (`np.nextafter`), as-of label reconstruction, leave-one-space-out ablation screening, actor-cluster bootstrap gates, cohort non-regression checks, and thread-local incumbent evaluation. |
 | [`adaptive.py`](../src/tiny_rec/adaptive.py) | 192 | FastAPI lifespan background monitor (5-minute poll, 1-hour surface cooldown, 1-hour single-writer lease), snapshot training off the HTTP path, and optimistic concurrency verification before publishing trials or promotions. |
-| [`rollout.py`](../src/tiny_rec/rollout.py) | 188 | Serving-time trial enrollment (14-day window, 10% deterministic treatment hash), personal-to-shared reader fallback, operator `freeze`/`status`, and automatic one-step `recover` fallback on model scoring exceptions. |
+| [`rollout.py`](../src/tiny_rec/rollout.py) | 282 | Lock-free read-snapshot trial planning (`plan_choice`) and write-time atomic commit (`apply_choice`) for 14-day 10% canary trials, out-of-order request timestamp protection, personal-to-shared fallback, `freeze`/`status`, and one-step `recover`. |
 | [`trial.py`](../src/tiny_rec/trial.py) | 128 | Post-trial Intention-to-Treat (ITT) all-channel outcome aggregation and operational guardrails (`p95_ms`, `fill`, `negative_rate`, arm consistency). |
 | [`comparison.py`](../src/tiny_rec/comparison.py) | 71 | Shared statistical primitives: exact binomial Sample Ratio Mismatch (`srm_p`), two-sided Welch's $t$-test 95% CI, 80%-power Minimum Detectable Effect (`mde80`), equivalence margins, and 500-draw paired actor-cluster bootstrap intervals. |
-| [`maintenance.py`](../src/tiny_rec/maintenance.py) | 160 | Retention-safe pruning of matured `decisions`, `impressions`, and unreferenced `feed_inventories`, `zlib` compaction of >24h decision audits, and optional WAL truncation + `VACUUM`. |
+| [`maintenance.py`](../src/tiny_rec/maintenance.py) | 206 | Bounded-memory (`500`-row batched) pruning of matured `decisions`, `impressions`, and unreferenced `feed_inventories`, incremental `blobopen` prefix resolution for transitive base inventory protection, `zlib` audit compaction, and optional WAL `VACUUM`. |
 
 ---
 
@@ -102,7 +102,7 @@ flowchart TD
 
 ### 2.1 Recommendation Request Lifecycle (`POST /v1/recommend`)
 
-Every recommendation request executes inside an atomic transaction (`BEGIN IMMEDIATE` via HTTP, or caller-managed transaction via `Engine.recommend`) while reading pre-built, immutable numpy arrays from the in-memory `Catalog` generation cache.
+HTTP requests use `Engine.recommend_concurrent`. Each worker reads a consistent SQLite snapshot and keeps references to the immutable catalog arrays. The worker ends the read transaction before clustering, retrieval, VW inference and serialization. Embedded callers retain control of the single transaction around `Engine.recommend(db, app, body, now)`.
 
 ```mermaid
 sequenceDiagram
@@ -116,30 +116,37 @@ sequenceDiagram
 
     Host->>API: POST /v1/recommend (Bearer token)
     API->>API: Verify 'recommend' scope, <=16 MiB body, OpenAPI schema
-    API->>DB: BEGIN IMMEDIATE
-    API->>Eng: core.recommend(db, app, body, now)
-    Eng->>DB: Fetch latest policy & check request_id idempotency
-    alt Matching retry within 24h & items still eligible at pinned revisions
-        Eng-->>Host: Replay exact stored RecommendResponse
-    else Conflicting payload or superseded items
-        Eng-->>Host: HTTP 409 idempotency_conflict / decision_superseded
+    API->>Eng: recommend_concurrent(open_db, app, body, now)
+    Eng->>DB: BEGIN
+    Eng->>DB: Read policy, request ID, profile and catalog generation
+    alt Matching retry within 24h and selected items still eligible at pinned revisions
+        Eng->>DB: End read transaction
+        Eng-->>Host: Replay exact stored response
+    else Conflict, superseded decision or missing profile revision
+        Eng->>DB: End read transaction
+        Eng-->>Host: HTTP 409 or 503
+    else New draw
+        Eng->>DB: Read history, inventory, active models and trial assignment
+        Eng->>DB: End read transaction
+        Eng->>Rank: Resolve clusters and prepare feed
+        Eng->>Ret: Score eligible documents and shortlist
+        Eng->>Rank: Draw slots and compute any shadow signals
+        Eng->>Eng: Mint tokens and serialize response and audit
+        Eng->>DB: BEGIN IMMEDIATE
+        Eng->>DB: Recheck request ID and snapshot inputs
+        alt Inputs unchanged
+            Eng->>DB: Apply rollout actions, store inventories, impressions and decision
+        else Concurrent winner or changed inputs
+            Eng->>Eng: Recheck replay or draw once in this write transaction
+        end
+        Eng->>DB: COMMIT on success, ROLLBACK on error
+        Eng-->>Host: Return committed response or error
     end
-    Eng->>DB: Verify profile_revision >= min_profile_revision (else 503)
-    Eng->>Eng: Load/refresh generation-keyed Catalog & Indexes
-    Eng->>DB: Reconstruct signed profile weights & active hides
-    Eng->>Eng: Intersect eligibility (public | allowlist) \ hidden
-    Eng->>Eng: Compress >6 positive weights into 6 recent + <=10 decayed medoids
-    Eng->>Ret: Resolve strategy (dense / weighted / blend / fallback / cold)
-    Eng->>Rank: Load/create zlib-compressed feed_inventories cluster map
-    Eng->>DB: Resolve active VW version or enroll in running 10% adaptive trial
-    Eng->>Rank: Build shortlist (<= max(64, limit)) & draw slots sequentially
-    opt Adaptive dense-first surface (unfrozen)
-        Eng->>Ret: Compute post-draw shadow_signals on <=64 returned slots
-    end
-    Eng->>DB: Mint impression_tokens -> INSERT impressions & decisions
-    API->>DB: COMMIT
-    Eng-->>Host: 200 OK {decision_id, policy_revision, profile_revision, items}
 ```
+
+The commit checks the catalog generation, policy and profile revisions, effective actor event count, first-feed status, active VW and logistic versions, automation state, running trial and assignment. A visibility event can change exposure history without changing the profile revision. Popularity controls also check for new visible impressions from other actors on the same surface. If maintenance pruned an inventory used by the draw, the retry rebuilds it.
+
+Trial enrollment, freezing, model recovery and new inventory rows become durable with the winning decision. A retry that finds a committed request ID applies the same fingerprint, expiration, eligibility and revision checks as a normal replay. A stale draw never publishes its tokens.
 
 ### 2.2 Event Ingestion & Reversible Attribution (`POST /v1/events`)
 
@@ -157,7 +164,7 @@ Event batches validate against `EventBatch` at the HTTP boundary before opening 
 
 ## 3. Transactional SQLite Schema Reference
 
-`store.initialize(path)` creates 23 tables inside a single SQLite file configured with `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=30000`, and `PRAGMA synchronous=NORMAL`.
+`store.initialize(path)` creates 24 tables inside a single SQLite file configured with `PRAGMA journal_mode=WAL`, `PRAGMA foreign_keys=ON`, `PRAGMA busy_timeout=30000`, and `PRAGMA synchronous=NORMAL`.
 
 ### 3.1 Catalog, Vector Spaces & Policies
 
@@ -167,9 +174,10 @@ Event batches validate against `EventBatch` at the HTTP boundary before opening 
 | `published` | `(app, id)` | Immutable first-publication Unix timestamp (`created`), written via `INSERT OR IGNORE` only when a non-tombstone document body first arrives. Survives subsequent revisions and pre-arrival tombstones. |
 | `embedding_spaces` | `(app, space)` | Permanent per-app space registry locking `kind` (`dense`, `sparse`, `multivector`) and `width` (`0` for `sparse`, column dimension $D \ge 1$ otherwise). |
 | `catalogs` | `(app)` | Monotonically incrementing integer `generation`, bumped on every document write, withdrawal, or `claim-legacy` operation to invalidate in-memory `Engine.cache` snapshots. |
+| `catalog_changes` | `(app, generation)` | Document ID changed in the same transaction as each generation increment. Every 256 writes per app, SQLite prunes the log to the latest 4,096 entries. A bulk legacy claim clears that app's log. |
 | `policies` | `(app, surface, revision)` | Immutable canonical JSON `body` of every published surface policy revision. |
 | `dense_defaults` | `(app, surface)` | Marker table recording surfaces created on `>= 0.2` so omitted `feed.dense_first` defaults to `True` while preserving pre-upgrade `blend` behavior on migrated surfaces. |
-| `feed_inventories` | `(id)` | `zlib`-compressed JSON array of `[doc_id, revision, cluster_group, published_ts]` keyed by `SHA-256([app, generation, space_weights, "spaces-cosine-v2", similarity, cluster_field, eligible_ids_digest])`. |
+| `feed_inventories` | `(id)` | A full snapshot stores a compressed JSON array of `[doc_id, revision, cluster_group, published_ts]` keyed by `SHA-256([app, generation, space_weights, "spaces-cosine-v2", vector_dtype, similarity, cluster_field, eligible_ids_digest])`. A public subset can store a compressed object with `base`, `drop` and `patch` keyed by `SHA-256(["delta-v1", base_key, sorted_dropped_ids])`. Both use `zlib`. |
 
 ### 3.2 Binary Vector Encoding (`documents.vectors` & `vector_layout`)
 
@@ -215,16 +223,28 @@ Tiny Rec achieves low-millisecond p95 latency (`~0.9–3.3 ms` warm dense across
 
 1. **Generation-Keyed `Catalog` Snapshot (`Engine.cache`)**:
    - Protected by `Engine.lock` (`threading.RLock`), `Engine.catalog(db, app)` checks `SELECT generation FROM catalogs WHERE app=?` (a single primary-key lookup) on every request.
-   - When `generation` is unchanged, all concurrent requests share the immutable `Catalog` dataclass containing pre-decoded `DenseIndex` contiguous float32 matrices (`matrix.flags.writeable = False`), sparse inverted lists, precomputed part centers, and `public_docs` / `public_digest`.
+   - The initial load sizes an immutable base segment from metadata and vector layouts, then streams SQLite blobs into the arrays. Lightweight document views expose metadata and vector blocks on demand.
+   - On a generation change, the engine checks the log for contiguous coverage and reads only changed IDs. Replaced and deleted base rows are masked. Live changes and unchanged rows from the previous delta form a new sorted segment. Retrieval combines both segments in document ID order before normalizing scores.
+   - A missing log entry, a gap over 4,096 generations, or more than `max(512, floor(0.02 × base_count))` distinct changes triggers a fresh two-pass load on the next catalog read. Older snapshots remain valid for their readers.
+   - Embedded callers can read their own uncommitted updates. Those snapshots stay private to the connection. SQLite rolls back a temporary cache marker with the transaction or savepoint, so reusing a generation after rollback cannot revive a discarded snapshot.
+   - Dense and multivector matrices default to `float16`. Scoring applies a `float32` inverse norm for each quantized row. Set `Engine(vector_dtype="float32")` to keep the original precision in memory. Both modes use read-only NumPy arrays and store sparse parts and term postings in compressed row and column formats (CSR and CSC).
+   - Public space counts, tag postings and ID lookups let routing and context scoring operate on the eligible rows. Hidden items and allowlists change the row selection without copying the embedding matrix.
+   - Exhaustive dense scoring reads up to 8,192 parts per tile in eligible order, carrying maxima across tile boundaries for multipart documents. Large batches use up to four workers for independent row reductions. The workers share read-only scores and write disjoint ranges. They never touch SQLite or the sampling RNG.
+   - The exact 30th percentile uses a histogram to identify the bins containing the two neighboring ranks, then partitions only those values. Tile buffers are bounded. The score matrix still takes four bytes per eligible row per dense reference in a batch of up to 32, in addition to the per-document signals.
    - **Zero Cross-User Contamination Invariant**: Request-time actor history (`seen`, `interacted`, `interests`, `seeds`) is isolated strictly inside ephemeral `feed.Selection` objects and never mutates any dictionary or array in `Catalog`.
-2. **Rollback-Verified Inventory Cluster Cache (`Engine.groups`)**:
-   - Bounded 4-entry FIFO dictionary mapping inventory SHA-256 keys to `{doc_id: cluster_label}` maps.
-   - Before trusting an in-memory hit, `feed.inventory()` executes `SELECT 1 FROM feed_inventories WHERE id=?` inside the current SQLite transaction so a rolled-back transaction can never leave phantom state in memory.
-3. **Locked Vowpal Wabbit Workspace Cache (`ranking._serving_workspace`)**:
-   - `@lru_cache(maxsize=4)` keyed by immutable `model: bytes` BLOBs avoids re-deserializing VW weights on every request.
-   - Because native C++ `vowpalwabbit.Workspace` instances are stateful across `predict()` calls, all serving and validation predictions acquire `ranking._workspace_lock` (`threading.RLock`). An `atexit` hook clears the cache cleanly before Python interpreter shutdown.
-4. **SQLite Concurrency & Off-Path Background Training**:
-   - FastAPI executes synchronous storage handlers inside Starlette's threadpool (`run_in_threadpool`). Write transactions use `BEGIN IMMEDIATE` with a 30-second `busy_timeout`; if lock contention exceeds the timeout, `api.py` translates `sqlite3.OperationalError` (`locked`/`busy`) into HTTP `503 {"code": "unavailable"}` instructing callers to retry with preserved IDs.
+   - Single-part dense spaces with at least `ivf_min_docs` members get a spherical IVF-Flat partition at full load or compaction. Deterministic spherical k-means trains up to 2,048 centroids on a strided sample. The builder reorders the matrix and inverse norms in bounded blocks. A pair of row maps keeps catalog lookup and exact scoring in document order. Each list is contiguous and internally sorted by document row.
+   - In `cascade`, each positive reference proposes its nearest 8% of lists (at least 24), and each dislike proposes half as many (at least 12). Negative-only searches also include distant lists. Background lists supply discovery candidates. The probe expands when eligibility filtering leaves too few rows. Every eligible delta row is scored. A separate sample of up to 4,096 eligible rows in document order supplies the cone baseline. Only the scalar outputs are reordered for evidence lookup.
+   - `exact` always scans every comparable eligible row. With the default threshold, 18,750 or fewer eligible rows also use exact retrieval. Explicitly lowering the build threshold scales the small-index scan cutoff and the probe fill target down so small indexes can be exercised. Multiple first-stage channels and adaptive cross-space proposals use exhaustive dense evidence to preserve weighted fusion and signed penalties.
+2. **Decision-time inventory caches**
+   - `Engine.base_groups` keeps up to eight public inventories. `Engine.groups` separately keeps up to 32 subset inventories. Both evict the least recently used entry and check that the app's inventory row still exists in the current transaction before reusing it.
+   - A public request hiding up to 10% of public IDs shares the base label map and integer cluster codes. The subset maps eligible positions past the dropped rows and applies any label changes. Allowlists and larger exclusions use complete snapshots.
+   - The engine recomputes the eligible partition when an excluded leader has surviving followers or an exclusion could change a borderline cosine comparison. It records only changed labels. `feed.load_inventory(db, app, key)` reconstructs historical rows from the stored data, including revisions and publication times.
+   - The shortlist finds the score cutoff by partitioning and takes ties in the request's original random order. If the leading candidates miss an interest or a diversity group, the search expands to the eligible rows.
+3. **Worker-local Vowpal Wabbit workspaces**
+   - Serving and validation use `ranking._get_thread_workspace`. Each worker caches its two most recently used models by immutable model bytes. Workers can predict concurrently without sharing VW's mutable example buffers.
+   - Eviction finishes the native workspace. Finalizers release the remaining workspaces on thread exit or at interpreter shutdown.
+4. **SQLite concurrency and background training**
+   - FastAPI runs synchronous storage handlers in Starlette's threadpool. Catalog, policy and event writes start with `BEGIN IMMEDIATE`. Recommendations acquire that lock for validation and persistence, including the occasional retry. SQLite uses a 30-second busy timeout. A busy or locked database returns HTTP `503` with code `unavailable`. Retry with the same IDs.
    - The background adaptive monitor (`adaptive.py`) wakes every `300s`, claims a 1-hour database lease (`adaptive_state.lease`), performs all candidate feature extraction, bootstrap ablations, and multi-pass VW fitting on a **non-blocking read transaction (`BEGIN`)**, and only acquires a sub-millisecond `BEGIN IMMEDIATE` lock at the end to verify that the lease, max policy revision, active VW parent, and active logistic version are all unchanged before committing.
 
 ---
@@ -282,4 +302,49 @@ with closing(store.connect(db_path)) as db, db:
     )
 ```
 
-For ASGI testing or custom FastAPI mounting, `tiny_rec.create_app(db_path, credentials, clock=None, max_body_bytes=16_777_216)` returns a fully configured `FastAPI` application instance supporting deterministic clock injection (`clock=lambda: now[0]`) and custom body size limits.
+For ASGI testing or custom FastAPI mounting, `tiny_rec.create_app(db_path, credentials, clock=None, *, max_body_bytes=16_777_216, vector_dtype="float16", ivf_min_docs=150_000)` returns a configured `FastAPI` application with an injectable clock, a request body size limit, and the same catalog precision and `SphericalIVF` indexing options as `Engine`.
+
+---
+
+## 6. Horizontal & Multi-Core Scaling Architecture
+
+Tiny Rec scales along **three orthogonal axes** without introducing external cache clusters, message brokers, or distributed consensus protocols:
+
+```mermaid
+flowchart LR
+    subgraph AppTier["Trusted Application Backend / L7 Router"]
+        R["Stateless L7 Router\n(NGINX / Envoy / App Proxy)\nHash by Bearer Token / Tenant / Cohort"]
+    end
+
+    subgraph Shard1["Shard Node 1 (tiny-rec serve + SQLite WAL #1)"]
+        W1A["Worker Thread 1\n(TLS VW + Tiled BLAS)"]
+        W1B["Worker Thread N\n(TLS VW + Tiled BLAS)"]
+        CAT1["Shared Immutable Columnar Catalog\n(fp16 + inv_norm + SphericalIVF + Delta)"]
+        DB1[("shard-1.sqlite\n(Apps A..K)")]
+        W1A & W1B --> CAT1
+        W1A & W1B -->|"<0.5ms Optimistic\nBEGIN IMMEDIATE"| DB1
+    end
+
+    subgraph ShardM["Shard Node M (tiny-rec serve + SQLite WAL #M)"]
+        WMA["Worker Thread 1\n(TLS VW + Tiled BLAS)"]
+        WMB["Worker Thread N\n(TLS VW + Tiled BLAS)"]
+        CATM["Shared Immutable Columnar Catalog\n(fp16 + inv_norm + SphericalIVF + Delta)"]
+        DBM[("shard-M.sqlite\n(Apps L..Z)")]
+        WMA & WMB --> CATM
+        WMA & WMB -->|"<0.5ms Optimistic\nBEGIN IMMEDIATE"| DBM
+    end
+
+    R -->|"Tenant / Cohort A..K"| Shard1
+    R -->|"Tenant / Cohort L..Z"| ShardM
+```
+
+1. **Axis 1 — Intra-Node Multi-Core Horizontal Concurrency (`recommend_concurrent`)**:
+   - **Lock-Free Read Snapshots**: `POST /v1/recommend` reads policy, profile state, and watermarks under a non-blocking SQLite `WAL` snapshot (`BEGIN`), releases the database transaction immediately, and executes all vector scoring, clustering, shortlisting, Vowpal Wabbit inference (`_get_thread_workspace` per-thread LRU), and JSON serialization concurrently across Starlette worker threads (`10×` single-node QPS gain at `100k` items).
+   - **Zero-Lock Idempotent Replays**: Matching 24-hour `request_id` retries and `409`/`503` pre-checks exit directly from the read snapshot without acquiring a write lock.
+   - **Serializable `< 0.5 ms` Optimistic Commits**: Only the final batch `INSERT` (`impressions` + `decisions` + deferred `feed_inventories` / `adaptive_actors`) acquires `BEGIN IMMEDIATE`, re-verifying all 10 snapshot watermarks in a single indexed SQL query (`_watermarks`) and re-drawing once under the writer lock if a concurrent mutation raced mid-flight.
+2. **Axis 2 — Shared-Nothing Multi-Node & Multi-Shard Horizontal Scaling**:
+   - **Strict `app`-Namespace Partitioning**: Every table in Tiny Rec's 24-table schema is partitioned by `app` (`PRIMARY KEY(app, ...)` or app-verified foreign keys) with **zero cross-app queries or shared globals**.
+   - **Linear Fleet Scale-Out ($M \times$ QPS & $M \times 10^6$ Items)**: Multi-tenant SaaS platforms, regional storefronts, or user-cohort-partitioned applications run $M$ independent `tiny-rec serve` instances (across multiple CPU sockets/containers on one host or across $M$ hosts, each backed by its own SQLite `WAL` file) behind a stateless L7 router hashing by `Authorization` bearer token or tenant ID. Write throughput, RAM capacity, and catalog volume scale linearly ($O(M)$) with zero inter-node network chatter.
+   - **Zero-Downtime Live Shard Rebalancing**: Individual `app` shards or single-tenant SQLite files migrate across nodes online via `sqlite3 .backup`, brief write drain / atomic L7 route switch, and `tiny-rec prune` cleanup.
+3. **Axis 3 — Two-Stage Upstream Sharded Retrieval (`eligibility.mode: "allowlist"`)**:
+   - When a single shared catalog exceeds one shard's $10^6$-item in-memory sweet spot ($10^7\text{--}10^9$ items), an upstream sharded ANN or lexical search cluster retrieves a coarse candidate pool (`10^3–10^4` IDs) and passes it via `eligibility: {"mode": "allowlist", "document_ids": [...]}`. Tiny Rec applies exact sub-millisecond `Base + Delta` vector lookups, multi-interest cone-calibrated reranking, reversible dislikes/undos, cluster diversity, exact propensities, and 14-day ITT bandit trials on the shortlist.

@@ -1,9 +1,9 @@
-"""Serving side of adaptive trials. Runs in the same transaction as the decision."""
+"""Plan adaptive trial assignments on a snapshot and commit them with the decision."""
 
 import json
 
 from . import learning
-from .store import digest, packed
+from .store import digest, loads, packed
 
 WHERE = "app=? AND surface=? AND policy_revision=?"
 TREATMENT = 0.10
@@ -133,9 +133,49 @@ def recover(db, scope, info):
             bandit._activate(db, scope, trial[0])
 
 
-def choose(db, scope, actor, now, strategy, info):
+def _can_enroll(db, scope, trial, actor, now):
+    version = trial["version"]
+    personal = db.execute(
+        f"SELECT 1 FROM personal_readers WHERE {WHERE} AND version=? LIMIT 1",
+        (*scope, version),
+    ).fetchone()
+    if personal and not supported(db, scope, version, actor):
+        return False
+    stop = now + trial["horizon"]
+    if stop < trial["ends"]:
+        return True
+    # A post-deadline request may have committed first. Check the whole
+    # assessment interval, including other draws skipped for this reason.
+    for (raw,) in db.execute(
+        f"""SELECT audit FROM decisions INDEXED BY decisions_actor
+            WHERE {WHERE} AND actor=? AND created BETWEEN ? AND ?""",
+        (*scope, actor, now, stop),
+    ):
+        info = loads(raw)["feed"]
+        if (
+            info.get("strategy") == "dense"
+            and info.get("trial", {}).get("version") != version
+        ):
+            return False
+    return True
+
+
+def _matches_incumbent(db, scope, trial, version):
+    return trial["parent"] == version and trial["logistic"] == learning.active_version(
+        db, *scope
+    )
+
+
+def plan_choice(db, scope, actor, now, strategy, info, *, pending_ops=None):
+    """Read model inputs without upgrading a WAL snapshot to a writer.
+
+    An optional caller-owned list preserves planned actions if model loading
+    raises and the caller must commit a fallback decision.
+    """
     from .bandit import _active
 
+    if pending_ops is None:
+        pending_ops = []
     version = _active(db, scope)
     trial = running(db, scope)
     if (
@@ -143,46 +183,100 @@ def choose(db, scope, actor, now, strategy, info):
         and strategy == "dense"
         and trial["started"] <= now < trial["ends"] + trial["horizon"]
     ):
-        if trial["parent"] != version or trial["logistic"] != learning.active_version(
-            db, *scope
-        ):
-            freeze(db, scope, "incumbent_changed")
+        if not _matches_incumbent(db, scope, trial, version):
+            pending_ops.append(("freeze", "incumbent_changed"))
         else:
             key = (*scope, trial["version"], actor)
             row = db.execute(
-                f"SELECT treatment FROM adaptive_actors WHERE {WHERE} AND version=? AND actor=?",
+                f"SELECT treatment,enrolled FROM adaptive_actors WHERE {WHERE} AND version=? AND actor=?",
                 key,
             ).fetchone()
-            personal = db.execute(
-                f"SELECT 1 FROM personal_readers WHERE {WHERE} AND version=? LIMIT 1",
-                (*scope, trial["version"]),
-            ).fetchone()
+            treatment = row["treatment"] if row else None
             if (
-                not row
-                and now < trial["ends"]
-                and (not personal or supported(db, scope, trial["version"], actor))
+                now < trial["ends"]
+                and (not row or now < row["enrolled"])
+                and (row or _can_enroll(db, scope, trial, actor, now))
             ):
-                db.execute(
-                    "INSERT INTO adaptive_actors VALUES (?,?,?,?,?,?,?)",
-                    (*key, now, int(arm(scope, trial["version"], actor))),
-                )
-                row = (arm(scope, trial["version"], actor),)
-            if row:
+                if not row:
+                    treatment = int(arm(scope, trial["version"], actor))
+                pending_ops.append(("enroll", (*key, now, treatment)))
+            if treatment is not None:
                 info["trial"] = {
                     "version": trial["version"],
-                    "arm": "challenger" if row[0] else "control",
+                    "arm": "challenger" if treatment else "control",
                 }
-                if row[0]:
+                if treatment:
                     version = trial["version"]
     active = load(db, scope, version)
     if not active:
-        return None
+        return None, pending_ops
     meta = json.loads(active["diagnostics"])
     if meta.get("automatic"):
         if strategy != "dense":
-            return None
+            return None, pending_ops
         actual = actor_version(db, scope, version, actor, meta)
         if actual != version:
             info["reader_fallback"] = "shared"
-            return load(db, scope, actual)
+            active = load(db, scope, actual)
+    return active, pending_ops
+
+
+def apply_choice(db, scope, pending_ops):
+    """Apply the one planned action under the decision's write lock.
+
+    A stale plan returns False before mutating state so the caller can
+    repeat the decision in its current transaction.
+    """
+    from .bandit import _active
+
+    if not pending_ops:
+        return True
+    ((action, data),) = pending_ops
+    trial = running(db, scope)
+    if not trial:
+        return False
+    matches = _matches_incumbent(db, scope, trial, _active(db, scope))
+    if action == "freeze":
+        if matches:
+            return False
+        freeze(db, scope, data)
+        return True
+    if action != "enroll":
+        raise ValueError("Unknown adaptive trial operation")
+    version, actor, enrolled, treatment = data[3:]
+    if (
+        not matches
+        or data[:3] != tuple(scope)
+        or trial["version"] != version
+        or not trial["started"] <= enrolled < trial["ends"]
+    ):
+        return False
+    # Requests can finish in reverse order. Keep the first decision's time
+    # even if the later one acquired the write lock first. Never change arm.
+    row = db.execute(
+        f"SELECT treatment,enrolled FROM adaptive_actors WHERE {WHERE} AND version=? AND actor=?",
+        data[:5],
+    ).fetchone()
+    if row:
+        if row["treatment"] != treatment:
+            return False
+        if enrolled < row["enrolled"]:
+            db.execute(
+                f"UPDATE adaptive_actors SET enrolled=? WHERE {WHERE} AND version=? AND actor=?",
+                (enrolled, *data[:5]),
+            )
+    else:
+        if not _can_enroll(db, scope, trial, actor, enrolled):
+            return False
+        db.execute("INSERT OR IGNORE INTO adaptive_actors VALUES (?,?,?,?,?,?,?)", data)
+    return True
+
+
+def choose(db, scope, actor, now, strategy, info):
+    """Single-transaction counterpart for embedded callers."""
+    ops = []
+    try:
+        active, _ = plan_choice(db, scope, actor, now, strategy, info, pending_ops=ops)
+    finally:
+        apply_choice(db, scope, ops)
     return active

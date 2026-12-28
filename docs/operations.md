@@ -34,8 +34,30 @@ uv run --locked --no-dev tiny-rec serve \
   --credentials /var/lib/tiny-rec/credentials.json
 ```
 
+By default, the catalog caches dense vectors and multivector token rows in `float16` with a `float32` inverse norm per row. A 384-dimensional row takes 772 bytes including the inverse norm, or 1,536 bytes with `--vector-dtype float32`. Rounding can change the order of nearly tied items or move a similarity across a clustering threshold. Use `float32` to retain the stored coordinates. Both modes read the same SQLite database and leave sparse weights unchanged.
+
+#### Large dense catalogs
+
+`tiny-rec serve --ivf-min-docs 150000` sets the minimum number of single-part documents **in each dense space** for an in-memory spherical IVF-Flat index. This is the default. `Engine` and `create_app` accept the same positive integer as `ivf_min_docs`. Changing it requires a new engine. SQLite stores the original vectors in the same format.
+
+The default `cascade` search probes dense neighborhoods independently for each interest and dislike. Broad profiles can touch most of the index. A small allowlist usually gets an exhaustive scan. Set the surface's `feed.retrieval_mode` to `"exact"` for exhaustive retrieval, or set the index threshold above the largest space to avoid the build as well. Check recall on representative queries before enabling approximation for a new workload. Weakly clustered embeddings can have low recall. Host-provided `metadata.cluster` values avoid the separate cold cost of inferring display groups.
+
+For a dense space covering every document, the index adds two 32-bit row maps, one 32-bit vector per centroid, list offsets and up to 4,096 sample positions. With 384-dimensional `float16` vectors this adds about 1.57% of matrix bytes at 150,000 rows, 1.45% at 250,000 and 1.24% at one million. Narrower vectors have higher relative overhead. Allow additional memory for training during catalog loads and for concurrent requests.
+
+Compare the two modes on the same synthetic workload with these commands.
+
+```sh
+uv run --locked --group eval python -m evals bench --fast-load --documents 250000 --requests 20 --ivf-min-docs 150000 --output /tmp/tiny-cascade.json
+uv run --locked --group eval python -m evals bench --fast-load --documents 250000 --requests 20 --retrieval-mode exact --output /tmp/tiny-exact.json
+```
+
+By default the benchmark publishes documents over HTTP. `--fast-load` writes batches to its disposable database, supplies host group labels, and seeds dense requests from `d0`. Synthetic dense batches skip HTTP validation and fingerprints. Mixed and Granite batches call the embedded writer. The report separates batch timing from per-document throughput. `retrieval.scored` records the first draw's candidate counts per space. Calibration samples are separate from those counts.
+
 > [!IMPORTANT]
-> **Single-Process Uvicorn Topology**: Run a single `tiny-rec serve` process per SQLite file. Tiny Rec caches immutable catalog matrices in process memory (`Engine.cache`), executes storage transactions across Starlette's threadpool (`BEGIN IMMEDIATE` with a 30s `busy_timeout`), and coordinates off-path adaptive learning via database leases (`adaptive_state.lease`). Running multiple OS worker processes against one SQLite file duplicates the in-memory vector matrix without improving SQLite single-writer throughput.
+> **Single-process deployment**
+> Run one `tiny-rec serve` process per SQLite file. Starlette workers share immutable catalog matrices and score recommendations concurrently. Each worker retains up to two VW workspaces, so allow memory for active workers and their retrieval buffers. Extra processes duplicate the catalog and still share one SQLite writer. The background learner coordinates through database leases.
+>
+> HTTP recommendations release their WAL read snapshot before scoring. A short `BEGIN IMMEDIATE` transaction validates the inputs and commits the decision and impressions together. Concurrent changes can force one fresh draw inside that write transaction. Cold inventory writes, large slates, long histories and retries can take longer than warm commits. Retry a busy response with the original request ID and payload.
 
 ### 2. Container Deployment (`Dockerfile`)
 
@@ -58,6 +80,31 @@ docker exec tiny-rec tiny-rec learning-status \
   --db /data/service.sqlite --app storefront --surface home --revision 1
 ```
 
+### 3. Horizontal Fleet & Multi-Shard Deployment Topologies
+
+Because every table, vector space, profile, and bandit model in Tiny Rec is strictly isolated by its `app` namespace (and each shard uses a single self-contained SQLite `WAL` file), you can scale horizontally across both **multiple cores on big-iron hosts** and **multiple machines in a cluster** without Redis, ZooKeeper, or distributed lock managers:
+
+1. **Multi-Shard Vertical Core Density (Multiple Shards on One Multi-Core Host)**:
+   - Never point multiple OS processes at the *same* `.sqlite` file (which duplicates the in-memory `Catalog` without increasing SQLite's 1-writer-per-file throughput).
+   - Instead, partition tenants/apps across $S$ independent SQLite files (`shard-0.sqlite` .. `shard-{S-1}.sqlite`), running one `tiny-rec serve --port 800{k} --db /var/lib/tiny-rec/shard-{k}.sqlite` process per shard. Each shard enjoys its own dedicated SQLite WAL writer **and** its own multi-threaded WAL read-snapshot scorer (`recommend_concurrent`), multiplying both write QPS and catalog capacity by $S$ with zero memory duplication.
+2. **Shared-Nothing Multi-Node L7 Fleet (Across Hosts / Kubernetes StatefulSets)**:
+   - Assign each tenant (`app` bearer token) or deterministic tenant hash bucket (`CRC32(app) mod M`) to one of $M$ `tiny-rec` nodes/pods (`1 pod = 1 container + 1 persistent NVMe volume`).
+   - Route `/v1/*` requests at your API gateway, NGINX/Envoy reverse proxy, or host backend client directly to the owning shard:
+     ```nginx
+     # Example NGINX L7 routing by tenant bearer token / X-TinyRec-Shard header
+     upstream tinyrec_shard_0 { server 10.0.1.10:8000 keepalive 32; }
+     upstream tinyrec_shard_1 { server 10.0.1.11:8000 keepalive 32; }
+     ```
+   - **Capacity per Shard (`float16` default, 384-d Dense)**:
+     - `100,000` live items: `~89 MiB` catalog heap (`~176 MB` process RSS), `~204 MB` disk, `~7.8 ms` warm p50, `0.2 ms` single-doc write refresh (`>115–130 recommend req/s` + `~900 event batches/s` per shard).
+     - `250,000` live items (`SphericalIVF` active): `~223 MiB` catalog heap (`~345 MB` process RSS), `~510 MB` disk, `~7.7–22 ms` warm p50, `0.3 ms` single-doc write refresh.
+     - `1,000,000` live items (`SphericalIVF` active): `~891 MiB` catalog heap (`~1.2–1.5 GB` process RSS), `~2.1 GB` disk, `~20–43 ms` warm p50.
+3. **Zero-Downtime Live Tenant / Shard Migration**:
+   - Copy a live shard online without blocking readers: `sqlite3 /data/shard-a.sqlite ".backup '/staging/shard-a-copy.sqlite'"`.
+   - Ship the snapshot to the target node, briefly pause writes for the migrating tenant (`503 unavailable` triggers safe idempotent client retries), replay or sync final delta writes, switch the L7 route to the new node, and run `tiny-rec prune --app <migrated_app> --retention-days 1` once old retention windows close.
+4. **Two-Stage Hybrid Scaling for Massive Shared Catalogs ($10^7\text{--}10^9$ Items)**:
+   - If a single tenant owns $> 10^6\text{--}10^7$ live items that cannot be partitioned by region, language, or surface, keep an upstream sharded ANN/search engine (e.g., Qdrant, Milvus, OpenSearch) for coarse Stage-1 candidate generation (`1,000–5,000` IDs) and pass those IDs to Tiny Rec via `eligibility: {"mode": "allowlist", "document_ids": [...]}` for stateful multi-interest reranking, dislike repulsion, diversity, exact propensities, and closed-loop bandit trials.
+
 ---
 
 ## Complete CLI Reference (`tiny-rec`)
@@ -71,7 +118,7 @@ rec() { uv run --locked --no-dev tiny-rec "$@"; }
 
 | Subcommand | Required & Optional Flags | Operational Purpose |
 | --- | --- | --- |
-| `serve` | `[--db PATH] [--credentials FILE] [--host 127.0.0.1] [--port 8000]` | Start the `/v1` FastAPI HTTP server and 5-minute background adaptive monitor. Reads `TINY_REC_CREDENTIALS` if `--credentials` is omitted. |
+| `serve` | `[--db PATH] [--credentials FILE] [--host 127.0.0.1] [--port 8000] [--vector-dtype {float16,float32}] [--ivf-min-docs N]` | Start the `/v1` FastAPI HTTP server and 5-minute background adaptive monitor. Reads `TINY_REC_CREDENTIALS` if `--credentials` is omitted. |
 | `inspect` | `--app APP --surface SURF --revision REV [--db PATH] (--request-id ID \| --actor KIND:ID --document DOC --visit VISIT) [--version N] [--as-of TS]` | Inspect a stored recommendation decision (`response`, `audit`, `vw_version`) or replay a 10-second implicit visit snapshot against active/frozen logistic scorer `version` (`0` = fixed rules). |
 | `coverage` | `--app APP --surface SURF --start TS --end TS [--all-channels-revision REV] [--db PATH]` | Attest complete surface display + target telemetry over a closed historical interval (`end >= start`, not in the future). Add `--all-channels-revision REV` when **all app channels including organic activity** were completely captured. |
 | `learning-status` | `--app APP --surface SURF --revision REV [--db PATH]` | Report active VW version, serving mode (`dense_first`, `signals`, `personal`, `ccb`), freeze flag, minimum sample gates, latest screening report, and trial enrollment/results. |
@@ -200,7 +247,7 @@ rec rollback --db "$DB" --app demo --surface first-feed --revision 1 --model vw
 
 - Publishing a new policy `revision` automatically freezes the superseded policy revision (`reason: "policy_changed"`).
 - Manually running `promote` or `rollback` on `--model vw` freezes automation so background jobs never overwrite an operator's explicit choice. Note that an automatic trial candidate **cannot** be manually promoted unless its randomized trial status is `"promoted"`.
-- **Automatic Scoring Fault Recovery**: If a VW workspace ever raises an exception during `/v1/recommend`, `Engine.recommend` transparently re-runs the draw with the exact same deterministic seed on the content prior (`model_fallback: "scoring_error"`), freezes automation, cancels the challenger if the error occurred in the treatment arm, or rolls the active incumbent back one version to its parent.
+- **Automatic Scoring Fault Recovery**: If a VW workspace ever raises an exception during `/v1/recommend`, the engine re-runs the draw with the exact same deterministic seed on the content prior (`model_fallback: "scoring_error"`), freezes automation, cancels the challenger if the error occurred in the treatment arm, or rolls the active incumbent back one version to its parent.
 
 ---
 
@@ -256,7 +303,9 @@ uv run --locked --no-dev tiny-rec train \
 
 ## Prune and compact ledger history
 
-Every `/v1/recommend` call persists a decision row, per-slot `impressions` rows, and (when a new eligible subset appears) a compressed `feed_inventories` snapshot (~17.8 KB per new-actor decision on a 10k catalog). On long-running services, run `tiny-rec prune` periodically (e.g., via daily cron or systemd timer):
+Each new recommendation persists a decision row and per-slot impressions. Decisions with the same eligible inventory share a compressed snapshot. If a user hides up to 10% of the public catalog, the engine stores the public snapshot once and records the excluded IDs and any changed cluster assignments for that subset. Allowlists and larger exclusions use full snapshots.
+
+Run `tiny-rec prune` periodically on long-running services. Preview the effects before choosing whether to compact audits or reclaim disk space.
 
 ```sh
 # Preview deletions, compactions, and protected active-window counts without writing
@@ -274,7 +323,7 @@ rec prune --db "$DB" --retention-days 30 --compact-audits --vacuum
 - **24-Hour Idempotency Floor**: `--retention-days` must be $\ge 1.0$ (`86,400s`); decisions younger than 24 hours are never deleted or compacted so exact `request_id` replays remain fast.
 - **Automatic Window & Trial Protection**: Any decision still inside its policy revision's `objective.window_seconds`, `experiment.window_seconds`, or a currently `running` adaptive trial (`created >= trial.started`) is **automatically protected** (`protected_decisions` in output JSON), even if older than `--retention-days`.
 - **Transparent Audit Compaction**: `--compact-audits` compresses retained `decisions.audit` JSON strings older than 24 hours into level-6 `zlib` BLOBs. `inspect`, `train`, background `adaptive` validation, and offline `evals` decompress BLOB and text audits seamlessly via `store.loads()`.
-- **Orphaned Inventory Cleanup**: `feed_inventories` snapshots unreferenced by any surviving decision are garbage-collected automatically. (Note: `events`, `states`, `occurrences`, `documents`, and trained models are preserved.)
+- **Inventory retention** follows every surviving decision through its inventory to any shared base snapshots. Pruning removes only inventories outside that set. It processes decisions in batches of up to 500 within one transaction and preserves events, states, occurrences, documents and trained models.
 
 ### Online Backups, Security & Privacy
 
