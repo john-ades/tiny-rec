@@ -1,14 +1,16 @@
-"""Safe storage pruning and audit compaction for long-running SQLite ledgers."""
+"""Profile erasure, storage pruning and audit compaction for SQLite ledgers."""
 
 from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import time
 import zlib
 from contextlib import closing
+from pathlib import Path
 
-from .engine import DECISION_TTL
+from .engine import DECISION_TTL, _check_actor_key, _delete_actor
 from .store import connect, initialize, loads
 
 _BATCH_SIZE = 500
@@ -61,6 +63,47 @@ def _delete_decisions(db, keys, dry_run):
     ).rowcount
     db.executemany("DELETE FROM decisions WHERE app=? AND request_id=?", keys)
     return deleted
+
+
+def delete_profile(
+    path,
+    *,
+    app: str,
+    actor: str,
+    vacuum: bool = False,
+    dry_run: bool = False,
+):
+    """Erase or count all rows for a qualified user or guest in one app."""
+    _check_actor_key(app, actor)
+    if dry_run:
+        # Preview an existing ledger without migrating it or taking the writer lock.
+        if not Path(path).is_file():
+            raise ValueError("Supply an existing database for a dry run.")
+        connection = sqlite3.connect(
+            Path(path).resolve().as_uri() + "?mode=ro", uri=True
+        )
+    else:
+        initialize(path)
+        connection = connect(path)
+    with closing(connection) as db:
+        with db:
+            db.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
+            counts = _delete_actor(db, app, actor, dry_run=dry_run)
+
+        vacuumed = False
+        if vacuum and not dry_run:
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.execute("VACUUM")
+            vacuumed = True
+
+    return {
+        "dry_run": dry_run,
+        "app": app,
+        "actor": actor,
+        "deleted": sum(counts.values()) > 0,
+        "counts": counts,
+        "vacuumed": vacuumed,
+    }
 
 
 def prune(

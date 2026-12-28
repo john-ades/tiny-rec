@@ -44,6 +44,88 @@ def actor_key(actor):
     return actor["kind"] + ":" + actor["id"]
 
 
+def validate_actor(actor) -> str:
+    if (
+        not isinstance(actor, Mapping)
+        or set(actor) != {"kind", "id"}
+        or actor.get("kind") not in ("user", "guest")
+        or not isinstance(actor.get("id"), str)
+        or not actor["id"]
+    ):
+        raise Failure(
+            400,
+            "invalid_request",
+            "Actor must specify kind ('user' or 'guest') and a nonempty string id.",
+        )
+    return actor_key(actor)
+
+
+def _check_actor_key(app: str, actor: str) -> None:
+    if not isinstance(app, str) or not app:
+        raise ValueError("app must be a nonempty string")
+    kind, sep, raw_id = actor.partition(":") if isinstance(actor, str) else ("", "", "")
+    if sep != ":" or kind not in ("user", "guest") or not raw_id:
+        raise ValueError("actor must be qualified as 'user:<id>' or 'guest:<id>'")
+
+
+def _delete_actor(db, app: str, actor: str, *, dry_run: bool = False) -> dict[str, int]:
+    """Delete or count all rows for a qualified actor ('user:<id>' or 'guest:<id>')."""
+    _check_actor_key(app, actor)
+
+    # Resolve impressions before removing their decisions. Project the actor
+    # onto each parent key to probe the full trial and reader primary keys.
+    specs = (
+        (
+            "impressions",
+            """WHERE app=? AND request_id IN (
+                   SELECT request_id FROM decisions WHERE app=? AND actor=?)""",
+            (app, app, actor),
+        ),
+        ("decisions", "WHERE app=? AND actor=?", (app, actor)),
+        ("events", "WHERE app=? AND actor=?", (app, actor)),
+        ("states", "WHERE app=? AND actor=?", (app, actor)),
+        ("evidence", "WHERE app=? AND actor=?", (app, actor)),
+        ("occurrences", "WHERE app=? AND actor=?", (app, actor)),
+        ("profiles", "WHERE app=? AND actor=?", (app, actor)),
+        (
+            "adaptive_actors",
+            """WHERE (app,surface,policy_revision,version,actor) IN (
+                   SELECT app,surface,policy_revision,version,?
+                   FROM adaptive_trials WHERE app=?)""",
+            (actor, app),
+        ),
+        (
+            "personal_readers",
+            """WHERE (app,surface,policy_revision,version,actor) IN (
+                   SELECT app,surface,policy_revision,version,?
+                   FROM vw_versions WHERE app=?)""",
+            (actor, app),
+        ),
+    )
+    counts: dict[str, int] = {}
+    for table, where, params in specs:
+        if dry_run:
+            counts[table] = db.execute(
+                f"SELECT COUNT(*) FROM {table} {where}", params
+            ).fetchone()[0]
+        else:
+            counts[table] = db.execute(f"DELETE FROM {table} {where}", params).rowcount
+    if not dry_run and sum(counts.values()) > 0:
+        db.execute(
+            """INSERT INTO erasures VALUES (?,1) ON CONFLICT(app)
+               DO UPDATE SET generation=generation+1""",
+            (app,),
+        )
+    return counts
+
+
+def delete_profile(db, app: str, actor: Mapping[str, str]) -> dict[str, bool]:
+    """Erase all stored state and history for actor within the caller's transaction."""
+    key = validate_actor(actor)
+    counts = _delete_actor(db, app, key)
+    return {"deleted": sum(counts.values()) > 0}
+
+
 def get_policy(db, app, surface, revision=None):
     sql = "SELECT body FROM policies WHERE app=? AND surface=?"
     args = (app, surface)
@@ -1068,12 +1150,15 @@ def _watermarks(db, scope, actor, now, request_id, popular_since, inventory):
         """SELECT
           EXISTS(SELECT 1 FROM decisions WHERE app=:app AND request_id=:request) AS decided,
           (SELECT generation FROM catalogs WHERE app=:app) AS generation,
+          (SELECT generation FROM erasures WHERE app=:app) AS erasures,
           (SELECT MAX(revision) FROM policies WHERE app=:app AND surface=:surface) AS policy,
           (SELECT revision FROM profiles WHERE app=:app AND actor=:actor) AS profile,
           (SELECT COUNT(*) FROM events WHERE app=:app AND actor=:actor AND effective=1
              AND received<=:now AND occurred<=:now) AS events,
           NOT EXISTS(SELECT 1 FROM decisions
              WHERE app=:app AND actor=:actor AND surface=:surface) AS first_feed,
+          CASE WHEN :tail_app IS NOT NULL AND :tail_app != :app THEN
+             (SELECT generation FROM erasures WHERE app=:tail_app) END AS tail_erasures,
           CASE WHEN :since IS NOT NULL THEN EXISTS(
              SELECT 1 FROM events NOT INDEXED WHERE rowid>:since
              AND app=:app AND surface=:surface AND effective=1
@@ -1102,7 +1187,8 @@ def _watermarks(db, scope, actor, now, request_id, popular_since, inventory):
             "actor": actor,
             "now": now,
             "request": request_id,
-            "since": popular_since,
+            "since": popular_since[0] if popular_since else None,
+            "tail_app": popular_since[1] if popular_since else None,
             "base": base,
             "delta": delta,
         },
@@ -1127,9 +1213,9 @@ class _Recommendation:
     all_refs: dict
     query_counts: dict
     info: dict
-    popular_since: int | None
+    popular_since: Row | None
     watermarks: Row
-    active: Row | None
+    active: Row | dict | None
     operations: list
     recover: bool
 
@@ -1160,6 +1246,9 @@ class Engine:
         self.base_groups = {}
         self.groups = {}
         self.lock = RLock()
+
+    def delete_profile(self, db, app: str, actor: Mapping[str, str]) -> dict[str, bool]:
+        return delete_profile(db, app, actor)
 
     def document(self, db, app, doc, revision, body, now=None):
         old = db.execute(
@@ -1489,13 +1578,14 @@ class Engine:
             if space in interests
             for row in block.rows
         ]
-        # Events are append-only. Check just the new rows for changes to
-        # cross-actor popularity instead of recounting a surface under lock.
+        # Check only new events under lock. SQLite takes app from the MAX
+        # row. Even a different app can free that rowid for reuse, so also
+        # check its erasure generation when validating the draw.
         popular_since = None
         if control == "popular":
             popular_since = db.execute(
-                "SELECT COALESCE(MAX(rowid), 0) FROM events"
-            ).fetchone()[0]
+                "SELECT COALESCE(MAX(rowid), 0), app FROM events"
+            ).fetchone()
         marks = _watermarks(
             db,
             scope_key,

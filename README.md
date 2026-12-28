@@ -17,7 +17,7 @@
     <a href="#quickstart">Quickstart</a> ·
     <a href="#why-tiny-rec">Why Tiny Rec</a> ·
     <a href="#ecosystem-comparison">Comparison</a> ·
-    <a href="#use-it-in-your-app">5-Endpoint API</a> ·
+    <a href="#use-it-in-your-app">6-Endpoint API</a> ·
     <a href="#interactive-simulations">Simulations</a> ·
     <a href="#research--benchmarks">Research &amp; Benchmarks</a> ·
     <a href="docs/README.md">Documentation</a>
@@ -28,13 +28,13 @@
 
 **Bring your own vectors and tell Tiny Rec what your users value.** It returns a diversified, personalized slate of document IDs in milliseconds and adapts on the very next request—starting with User #1, with zero GPUs, zero external clusters, and one transactional SQLite file.
 
-Your application backend owns source content, access control, and embedding encoders. Tiny Rec handles what stateless vector databases leave out and what heavyweight RecSys stacks overcomplicate: **anisotropy-calibrated multi-interest user profiles**, **reversible feedback (`save`, `dislike`, `undo`, `hide`)**, **dense + sparse + ColBERT MaxSim cascade retrieval**, **topic-clustered MMR discovery**, **exact counterfactual slate propensities**, and **autonomous Vowpal Wabbit challenger trials** gated on causal Intention-to-Treat lift.
+Your application backend owns source content, access control, and embedding encoders. Tiny Rec handles what stateless vector databases leave out and what heavyweight RecSys stacks overcomplicate: **anisotropy-calibrated multi-interest user profiles**, **reversible feedback (`save`, `dislike`, `undo`, `hide`) and zero-trace profile erasure**, **dense + sparse + ColBERT MaxSim cascade retrieval**, **topic-clustered MMR discovery**, **exact counterfactual slate propensities**, and **autonomous Vowpal Wabbit challenger trials** gated on causal Intention-to-Treat lift.
 
 ---
 
 ## Why Tiny Rec
 
-- **Useful From User #1, Reversible Forever**: New surfaces require zero pretraining. Cold feeds use anisotropy-calibrated dense priors that preserve multiple orthogonal hobbies without centroid collapse, repel explicit dislikes without collateral damage, and cleanly reverse state undos and rating edits across revisions.
+- **Useful From User #1, Reversible Forever**: New surfaces require zero pretraining. Cold feeds use anisotropy-calibrated dense priors that preserve multiple orthogonal hobbies without centroid collapse, repel explicit dislikes without collateral damage, cleanly reverse state undos and rating edits across revisions, and support atomic zero-trace actor erasure (`DELETE /v1/profiles`).
 - **Hybrid Multi-Space Geometry (`Dense` + `Sparse` + `ColBERT MaxSim`)**: Publish any mix of dense vectors, sparse term weights (TF-IDF, BM25, SPLADE), and variable-length token/patch matrices under versioned `space_id`s. Columnar `float16` + `<f4` inverse-norm storage, CSR/CSC sparse postings, spherical `IVF-Flat` dense partitions, and two-stage `cascade` shortlisting cut memory by `69%–82%` while preserving exact `float32` ranking quality.
 - **Bounded Two-Timescale User Memory**: Recent active interactions stay at full multi-part resolution while older history compresses into $O(1)$-probed, recency-decayed catalog medoids ($\le 16$ positive references)—keeping returning-reader latency flat regardless of lifetime history length.
 - **Whole-Slate Diversity, Discovery & Exact Propensities**: Sequential Plackett-Luce / plausible-rival $\epsilon$-masked slot selection enforces cluster round-robins, per-interest shortlist quotas, and Maximal Marginal Relevance (MMR) discovery slots while logging exact conditional selection probabilities and hex `support` bitmasks for Off-Policy Evaluation (IPS, SNIPS, Doubly Robust).
@@ -53,7 +53,7 @@ Tiny Rec occupies the architectural gap between **stateless vector databases**, 
 | **Runtime Topology** | **1 process + 1 SQLite WAL / shard (multi-core CPU; shared-nothing L7 fleet)** | Server / cluster (Rust / Go / C++ / PG) | Master + Worker + Server + Redis + SQL | Python + PyTorch / TensorFlow + GPU | In-process Python batch fit | C++ / Python CLI & library |
 | **First-User Cold Start (0 History)** | **Native** (seeds, query vectors, calibrated priors) | Query vector search only | Fallback to popular / latest / item tags | Requires historical training corpus | Cold without side features / refit | Requires pre-trained weights or exploration |
 | **Dense + Sparse + ColBERT MaxSim** | **All three + 2-stage cascade** | Yes (Qdrant / Milvus); Dense only (`pgvector`) | Single dense / tag metadata | Custom neural towers | Sparse interaction matrices | Flat / quadratic feature namespaces |
-| **Signed Multi-Interest & Exact `Undo`** | **Built-in** (cone-calibrated + monotonic state keys) | App must build external state | Positive/read feedback; batch rebuilds | Offline dataset retraining | Positive/implicit matrices; batch refit | App must manage state & feature replay |
+| **Signed Multi-Interest, `Undo` & Erasure** | **Built-in** (cone-calibrated, monotonic state keys & atomic 9-table erasure) | App must build external state | Positive/read feedback; batch rebuilds | Offline dataset retraining | Positive/implicit matrices; batch refit | App must manage state & feature replay |
 | **Cluster Diversity & MMR Discovery** | **Sequential slot masks + per-hobby quotas** | Basic grouping / MMR query API | Category round-robin / replacement | Post-processing custom code | None (top-$K$ dot product) | None (requires custom ADF mask logic) |
 | **Exact Ordered-Slate OPE Propensities** | **Logged per slot** + IPS / SNIPS / DR | No | No | Offline metrics only | Offline metrics only | Logs single/CCB draw; no storage ledger |
 | **Online Bandits & Position Debiasing** | **VW `ccb` + `signals` + Linear-PAL** | No | Offline CF / factorization machines | Deep LTR / offline models | No | **Core engine** (used inside Tiny Rec) |
@@ -110,7 +110,7 @@ Interactive OpenAPI 3.1 explorer: `http://127.0.0.1:8000/docs` · Raw contract: 
 
 ## Use It in Your App
 
-Tiny Rec exposes **five transactional HTTP operations** ([full API reference](docs/api.md)):
+Tiny Rec exposes **six transactional HTTP operations** ([full API reference](docs/api.md)):
 
 | Endpoint | Scope | Role |
 | --- | --- | --- |
@@ -119,6 +119,7 @@ Tiny Rec exposes **five transactional HTTP operations** ([full API reference](do
 | `DELETE /v1/documents/{document_id}?revision=N` | `catalog` | Commit a monotonic withdrawal tombstone |
 | `POST /v1/recommend` | `recommend` | Rank authorized (`public` or `allowlist`) items using profile history, `seed_document_ids`, or `seed_vectors` |
 | `POST /v1/events` | `events` (+ `outcomes`) | Ingest `$visible` exposures, implicit observations, reversible state updates (`undo`/`hide`), and confirmed outcomes |
+| [`DELETE /v1/profiles?kind={user\|guest}&id={id}`](docs/api.md#delete-an-actor-profile) | `profiles` | Erase one actor's history, preferences, outcomes and trial enrollments across all surfaces in the authenticated app |
 
 ### Multi-Representation Vector Spaces
 
@@ -228,9 +229,9 @@ uv run --locked --group eval python -m evals bench --fast-load --documents 25000
 ## Documentation
 
 - **[Documentation Overview (`docs/README.md`)](docs/README.md)** — Guided tour, core design invariants, horizontal scaling model, and lifecycle diagrams.
-- **[System Architecture & Internals (`docs/architecture.md`)](docs/architecture.md)** — Module breakdown, 24-table SQLite schema, columnar `float16 + inv_norm` & CSR/CSC storage, Base + Delta catalogs, spherical IVF-Flat, lock-free multi-core concurrency, and horizontal sharding topologies.
-- **[HTTP & Python API Reference (`docs/api.md`)](docs/api.md)** — Bearer scopes, `/v1/*` request/response schemas, vector space contracts, action state machines, error codes, and diversity settings.
-- **[Operations & CLI Playbook (`docs/operations.md`)](docs/operations.md)** — Bare-metal, Docker & horizontally sharded L7 fleet deployment, `--vector-dtype` & `--ivf-min-docs` tuning, all 12 `tiny-rec` CLI commands, coverage attestation, adaptive trials, `prune --compact-audits`, backups, and `0.1 → 1.0` migration.
+- **[System Architecture & Internals (`docs/architecture.md`)](docs/architecture.md)** — Module breakdown, SQLite schema (25 core tables and 2 scorer tables), columnar `float16 + inv_norm` & CSR/CSC storage, Base + Delta catalogs, spherical IVF-Flat, lock-free multi-core concurrency, and horizontal sharding topologies.
+- **[HTTP & Python API Reference (`docs/api.md`)](docs/api.md)** — Bearer scopes, all 6 `/v1/*` request/response schemas (including profile deletion), vector space contracts, action state machines, error codes, and diversity settings.
+- **[Operations & CLI Playbook (`docs/operations.md`)](docs/operations.md)** — Bare-metal, Docker & horizontally sharded L7 fleet deployment, `--vector-dtype` & `--ivf-min-docs` tuning, all 13 `tiny-rec` CLI commands including `delete-profile`, coverage attestation, adaptive trials, `prune --compact-audits`, backups, and `0.1 → 1.0` migration.
 - **[Evaluation & Causal Testing Guide (`docs/evaluation.md`)](docs/evaluation.md)** — All 8 `python -m evals` commands, exhaustive judgments, preference-shift trajectories, ordered-slate OPE (IPS/SNIPS/DR), Intention-to-Treat A/B experiments, and `--fast-load` large-catalog benchmarking.
 - **[Research Foundation & Whitepaper (`docs/research.md`)](docs/research.md)** — Mathematical derivations, calibrated half-precision & sub-linear IVF systems architecture, literature review (32 references), staged ablations, `10k–1M` scaling benchmarks, negative results, and multi-clock roadmap.
 - **[Interactive Simulations (`simulations/README.md`)](simulations/README.md)** — Dataset attributions, feature construction, and live display-window training across 10+2 local apps.
@@ -239,7 +240,7 @@ uv run --locked --group eval python -m evals bench --fast-load --documents 25000
 
 ## Development
 
-Run the full CI verification pipeline locally (272 tests, Ruff lint, `ty` typecheck, offline examples, and isolated wheel build):
+Run the full CI verification pipeline locally (313 tests, Ruff lint, `ty` typecheck, offline examples, and isolated wheel build):
 
 ```sh
 uv run --locked --group eval pytest -q

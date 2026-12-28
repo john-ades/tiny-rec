@@ -11,6 +11,11 @@ from .rollout import WHERE
 INTERVAL = 300
 
 
+def _erasures(db, app):
+    row = db.execute("SELECT generation FROM erasures WHERE app=?", (app,)).fetchone()
+    return row[0] if row else 0
+
+
 def _claim(db, scope, now):
     token = secrets.token_hex(16)
     with db:
@@ -71,10 +76,7 @@ def _start(db, scope, now, parent, logistic, report, candidate):
         "INSERT INTO vw_versions VALUES (?,?,?,?,?,?,?)",
         (*scope, version, blob, store.packed(meta), now),
     )
-    db.executemany(
-        "INSERT INTO personal_readers VALUES (?,?,?,?,?)",
-        ((*scope, version, actor) for actor in readers),
-    )
+    rollout.register_readers(db, scope, version, readers)
     db.execute(
         """INSERT INTO adaptive_trials(app,surface,policy_revision,version,parent,logistic,started,ends,horizon,status)
                   VALUES (?,?,?,?,?,?,?,?,?,'running')""",
@@ -98,6 +100,7 @@ def step(db, scope, now):
     try:
         with db:
             db.execute("BEGIN")
+            erasures = _erasures(db, scope[0])
             state = rollout.state(db, scope)
             parent = bandit._active(db, scope)
             logistic = learning.active_version(db, *scope)
@@ -110,6 +113,7 @@ def step(db, scope, now):
             db.execute("BEGIN IMMEDIATE")
             if (
                 rollout.state(db, scope)["lease"] != token
+                or _erasures(db, scope[0]) != erasures
                 or db.execute(
                     "SELECT MAX(revision) FROM policies WHERE app=? AND surface=?",
                     scope[:2],

@@ -1,6 +1,6 @@
 # API setup and usage
 
-Tiny Rec serves trusted application backends over a compact, five-endpoint HTTP JSON contract ([`openapi.yaml`](../src/tiny_rec/openapi.yaml)) or an equivalent in-process Python API ([`architecture.md`](architecture.md#5-embedded-in-process-python-api)).
+Tiny Rec serves trusted application backends over a compact, six-endpoint HTTP JSON contract ([`openapi.yaml`](../src/tiny_rec/openapi.yaml)) or an equivalent in-process Python API ([`architecture.md`](architecture.md#5-embedded-in-process-python-api)).
 
 The bearer credential selects the isolated **`app` namespace** for every document, vector space, policy, actor profile, impression token, and event ID. Within that namespace, your backend authenticates end users, determines which documents an actor is currently permitted to see, generates vector representations, and renders the returned document IDs from its own primary database. A **surface** names a distinct recommendation placement such as `home`, `search`, or `related-articles`, governed by a versioned policy mapping your application's action names to formal feedback semantics.
 
@@ -23,6 +23,10 @@ cat > .tiny-rec/guide-credentials.json <<'JSON'
   "local-outcome-token": {
     "app": "demo",
     "scopes": ["events", "outcomes"]
+  },
+  "local-erasure-token": {
+    "app": "demo",
+    "scopes": ["profiles"]
   }
 }
 JSON
@@ -39,7 +43,7 @@ uv run --locked --no-dev tiny-rec serve \
 Credentials may be supplied via `--credentials FILE` or as a JSON string in the `TINY_REC_CREDENTIALS` environment variable (`--credentials` takes precedence). Startup strictly validates the credential table and exits with code `2` on malformed entries:
 
 - Each key must be a non-empty string containing **no whitespace** (`Authorization: Bearer <token>`).
-- Each value must specify a non-empty string `"app"` and a list of `"scopes"` drawn from the five valid scopes below.
+- Each value must specify a non-empty string `"app"` and a list of `"scopes"` drawn from the six valid scopes below. Existing credentials keep their permissions. Only a backend that deletes profiles needs the optional `profiles` scope.
 - Multiple tokens may map to the same `"app"` with different least-privilege scopes (for example, separating catalog publishers, frontend feed servers, and backend order/outcome webhooks).
 - **Horizontal Sharding Boundary**: Because every SQLite table, embedding space, actor profile, and model registry entry is strictly partitioned by `"app"` with zero cross-app state, multi-tenant platforms can shard `"app"` namespaces horizontally across any number of independent `tiny-rec serve` nodes behind a stateless L7 HTTP proxy without changing a single request payload; see [Horizontal & Multi-Core Scaling Architecture](architecture.md#6-horizontal--multi-core-scaling-architecture).
 - Request bodies are streamed and capped at **16 MiB** (`16,777,216` bytes) by default (`max_body_bytes` in `create_app`), and all JSON numbers must be finite IEEE-754 values (`NaN` and `Infinity` are rejected with HTTP `400 invalid_json`).
@@ -51,6 +55,7 @@ Credentials may be supplied via `--credentials FILE` or as a JSON string in the 
 | `DELETE /v1/documents/{document_id}?revision=N` | `catalog` | Commit a monotonic withdrawal tombstone |
 | `POST /v1/recommend` | `recommend` | Select an ordered list of eligible document IDs and mint impression tokens |
 | `POST /v1/events` | `events` (+ `outcomes` for outcome rows) | Ingest `$visible` exposures, observations, reversible states, and confirmed outcomes |
+| `DELETE /v1/profiles?kind={user\|guest}&id={id}` | `profiles` | [Erase one actor across all surfaces in this app](#delete-an-actor-profile) |
 
 When running locally, interactive Swagger UI docs are served at `http://127.0.0.1:8000/docs` and the raw OpenAPI 3.1 schema is served at `http://127.0.0.1:8000/openapi.json`. To run the standalone quickstart script against this running server instead of an ephemeral database, execute `TINY_REC_TOKEN=local-demo-token uv run --locked python examples/first_feed.py` in a second terminal.
 
@@ -299,6 +304,27 @@ Withdrawal commits a durable tombstone (`{"revision": 2}`), increments the app's
 
 ---
 
+## Delete an actor profile
+
+Use a dedicated backend token with the `profiles` scope. This operation can erase confirmed outcomes and active trial enrollments, even if the token has no event or outcome permissions.
+
+```sh
+curl --silent --show-error --fail-with-body -X DELETE "$API/profiles" \
+  -H 'Authorization: Bearer local-erasure-token' \
+  --url-query 'kind=user' --url-query 'id=reader-7'
+```
+
+Supply `kind` (`user` or `guest`) and a nonempty `id` exactly once each. Pass the raw ID to `--url-query` so it encodes characters such as `/`, `&` and spaces. Missing, duplicate or invalid values return `400 invalid_request`.
+
+The example removes `user:reader-7` across every surface in `demo` in one transaction. It leaves `guest:reader-7` and other apps untouched. HTTP `200` returns `{"deleted": true}` if any rows were removed or `{"deleted": false}` for an unknown actor or an idempotent retry.
+
+- **For a reset**, discard cached feeds and clear `min_profile_revision`. The next feed starts at revision `0` with no hidden items or history. A higher watermark returns `503 profile_watermark_unavailable` until new activity reaches it. Reusing an erased `request_id` creates a fresh decision.
+- **For account deletion**, stop forwarding requests and queued events for the actor before erasing it. Old impression tokens cause row-level `rejected` results with `invalid_attribution`. Tiny Rec retains no actor tombstone, so valid tokenless organic activity can recreate the profile.
+
+See [user data erasure](operations.md#user-data-erasure-gdpr--right-to-erasure) for operator previews, model retention and disk cleanup.
+
+---
+
 ## Handle request errors and retries
 
 All non-2xx HTTP responses return `{"code": "<machine_code>", "message": "<explanation>"}`:
@@ -313,13 +339,13 @@ All non-2xx HTTP responses return `{"code": "<machine_code>", "message": "<expla
 | `400` | `incompatible_space` | Reusing a registered `space_id` with a different `type` or vector dimension, or querying an unregistered space, or using reserved `__tiny_rec_legacy_384__`. |
 | `400` | `unknown_objective` / `invalid_objective` / `boost_budget` / `invalid_experiment` / `invalid_feed` | Policy invariant violation (unmapped objective, `positive_weight_only` on non-state action, $\sum \text{boost} > 1$, experiment without nonzero objective, or `strict: true` with `diverse: false`). |
 | `401` | `unauthenticated` | Missing or unrecognized `Authorization: Bearer <token>` header. |
-| `403` | `forbidden` | Valid token lacks the endpoint's required scope (`catalog`, `policy`, `recommend`, `events`). |
+| `403` | `forbidden` | Valid token lacks the endpoint's required scope (`catalog`, `policy`, `recommend`, `events`, `profiles`). |
 | `404` | `unknown_surface` | Surface has no published policy in this `app` namespace. Publish a policy first. |
 | `409` | `revision_conflict` | Document or policy `revision` is older than current state, or equals current revision with different content. |
 | `409` | `unknown_policy_revision` | Event batch references a `policy_revision` that does not exist on a known surface. |
 | `409` | `idempotency_conflict` | Reused `request_id` on `/v1/recommend` with altered request parameters. Mint a fresh `request_id`. |
 | `409` | `decision_superseded` | Matching `request_id` retry arrived after 24h expiry, or a previously returned item was withdrawn, hidden, de-authorized, or updated to a newer `document_revision`. Re-issue with a fresh `request_id`. |
-| `503` | `profile_watermark_unavailable` | Stored actor `profile_revision` is below requested `min_profile_revision`. Retry once event commit completes. |
+| `503` | `profile_watermark_unavailable` | Stored actor `profile_revision` is below requested `min_profile_revision`. Retry after the event commits or clear the cached watermark after deletion. |
 | `503` | `unavailable` | SQLite write lock contention exceeded `busy_timeout`. Safe to retry with the **exact same IDs** and payload. |
 
 ---

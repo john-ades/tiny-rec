@@ -17,7 +17,9 @@ from . import adaptive, engine, retrieval
 from .store import connect, initialize, packed
 
 CONTRACT = yaml.safe_load(files("tiny_rec").joinpath("openapi.yaml").read_text())
-VALID_SCOPES = frozenset({"catalog", "policy", "recommend", "events", "outcomes"})
+VALID_SCOPES = frozenset(
+    {"catalog", "policy", "recommend", "events", "outcomes", "profiles"}
+)
 MAX_BODY_BYTES = 16 * 1024 * 1024
 
 
@@ -237,5 +239,19 @@ def create_app(
             return tx(engine.ingest, auth["app"], b, auth["scopes"], now())
 
         return await run_in_threadpool(run)
+
+    @api.delete("/v1/profiles")
+    async def delete_profile(request: Request):
+        auth = authenticate(request, "profiles")
+        kinds = request.query_params.getlist("kind")
+        ids = request.query_params.getlist("id")
+        if len(kinds) != 1 or kinds[0] not in ("user", "guest"):
+            raise engine.Failure(
+                400, "invalid_request", "Supply kind as 'user' or 'guest'."
+            )
+        if len(ids) != 1 or not ids[0]:
+            raise engine.Failure(400, "invalid_request", "Supply a nonempty actor id.")
+        actor = {"kind": kinds[0], "id": ids[0]}
+        return await run_in_threadpool(tx, engine.delete_profile, auth["app"], actor)
 
     return api

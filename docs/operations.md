@@ -2,7 +2,7 @@
 
 Tiny Rec keeps its vector catalog, surface policies, user state, impression ledger, propensity audits, and trained model versions inside **one transactional SQLite database (`WAL` mode)**. Every operational CLI command targets that same `--db` path (default `.tiny-rec/service.sqlite`) and prints machine-readable JSON (`allow_nan=False`) to `stdout`.
 
-This guide covers production deployment topologies, the complete 12-command `tiny-rec` CLI reference, autonomous dense-first VW learning and randomized trials, manual model governance, ledger pruning and audit compaction, online backups, and `0.1 → 1.0` migration.
+This guide covers production deployment topologies, the complete 13-command `tiny-rec` CLI reference, autonomous dense-first VW learning and randomized trials, manual model governance, ledger pruning and audit compaction, online backups, and `0.1 → 1.0` migration.
 
 ---
 
@@ -129,6 +129,7 @@ rec() { uv run --locked --no-dev tiny-rec "$@"; }
 | `promote` | `--app APP --surface SURF --revision REV --version N [--model logistic\|vw] [--db PATH]` | Activate candidate `version` `N` for live serving. Verifies the active incumbent has not changed since `N` was trained. Promoting `vw` freezes automation. |
 | `rollback` | `--app APP --surface SURF --revision REV [--model logistic\|vw] [--db PATH]` | Revert active model to its recorded `parent_version` / `incumbent` (`0` returns to fixed rules / content prior). Rolling back `vw` freezes automation. |
 | `prune` | `[--db PATH] [--retention-days 30] [--app APP] [--as-of TS] [--compact-audits] [--vacuum] [--dry-run]` | Delete matured decisions, impressions, and orphaned `feed_inventories` older than `--retention-days` ($\ge 1.0$), optionally `zlib`-compressing retained $>24\text{h}$ audits and running `VACUUM`. |
+| `delete-profile` | `--app APP --actor KIND:ID [--db PATH] [--dry-run] [--vacuum]` | Preview or erase one user or guest across all surfaces, optionally checkpointing the WAL and reclaiming free pages. |
 | `claim-legacy` | `--app APP --space-id SPACE [--db PATH]` | One-time offline `0.1 → 1.0` migration assigning a verified host `space_id` to unidentified 384-d legacy blobs in `app`. |
 
 ---
@@ -297,7 +298,7 @@ uv run --locked --no-dev tiny-rec train \
 | --- | --- |
 | `ccb` *(default)* | **Conditional Contextual Bandit (`--ccb_explore_adf --epsilon 0.15 -b 16 -q sm -q sr`)**: Learns directly from logged slot actions, feasible slot hex masks, signed rewards, and conditional selection probabilities across `|s` (context), `|a` (prior), `|m` (short categorical metadata), and `|r` (per-space retrieval, exposure, and interest coverage features). Replaces the slot draw directly when promoted. |
 | `signals` | **Shared Action Predictor (`--loss_function logistic --link logistic -b 20 -q sr`)**: Multi-pass L2-regularized predictor anchored on `prior`, per-space similarity and signed affinities, cross-space concordance (`min_sim`, `spread`, `min_net`, `cov`), and Linear-PAL training-time slot-position offsets (`|b`, evaluated at reference slot `0` at serve time). Orders feasible slot masks by `weight * (p - base_rate)` while preserving 15% plausible-mask exploration. |
-| `personal` | **Reader-Specific Signal Predictor**: Adds hierarchical `PERSONAL_SCALE = 0.22` hashed actor-by-space terms (`|u`) on top of `signals`. Recommended only after verifying gains over shared `signals` on returning readers. |
+| `personal` | **Reader-Specific Signal Predictor**: Adds hierarchical `PERSONAL_SCALE = 0.22` hashed actor-by-space terms (`|u`) on top of `signals` and registers trained actors in `personal_readers` (unlisted or erased actors score only shared features). Recommended only after verifying gains over shared `signals` on returning readers. |
 
 ---
 
@@ -325,6 +326,21 @@ rec prune --db "$DB" --retention-days 30 --compact-audits --vacuum
 - **Transparent Audit Compaction**: `--compact-audits` compresses retained `decisions.audit` JSON strings older than 24 hours into level-6 `zlib` BLOBs. `inspect`, `train`, background `adaptive` validation, and offline `evals` decompress BLOB and text audits seamlessly via `store.loads()`.
 - **Inventory retention** follows every surviving decision through its inventory to any shared base snapshots. Pruning removes only inventories outside that set. It processes decisions in batches of up to 500 within one transaction and preserves events, states, occurrences, documents and trained models.
 
+### User data erasure (GDPR / Right to Erasure)
+
+Stop forwarding requests and queued events for the account first. A tokenless event can create a fresh profile. For live deletion, call [`DELETE /v1/profiles`](api.md#delete-an-actor-profile) with a dedicated `profiles` credential. With direct database access, use `tiny-rec delete-profile` to preview the affected rows or reclaim disk space.
+
+```sh
+rec delete-profile --db "$DB" --app demo --actor user:reader-7 --dry-run
+rec delete-profile --db "$DB" --app demo --actor user:reader-7 --vacuum
+```
+
+Supply `user:<id>` or `guest:<id>`. Both commands report per-table `counts` across the nine affected tables. A dry run opens an existing database read-only, skips schema upgrades and ignores `--vacuum`. Its `deleted` flag indicates whether any rows would be removed. The live command commits the deletion in one transaction, including recent decisions and active trial enrollments that routine pruning protects.
+
+- **Schedule disk cleanup** separately from HTTP deletion. During a quiet window, `--vacuum` requests a truncating WAL checkpoint after the commit and runs `VACUUM` to reclaim free B-tree pages across the database. Active readers can delay WAL truncation. Scheduled `tiny-rec prune` removes unreferenced `feed_inventories` while retaining snapshots that other decisions share.
+- **Review active models** because deletion preserves trained weights and aggregate delivery counts. Removing an actor from `personal_readers` routes that ID to the shared version of an automatic personal VW model. Manual personal models use only their shared features for unlisted actors. Older manual versions lack an allowlist, so they require a recorded exposure from before the training cutoff to use reader features. Retrain and replace models if you need to remove historical contributions from the weights.
+- **Protect other copies** of actor IDs. Redact query strings from access logs and restrict access to CLI output, which includes the qualified actor. Apply your retention policy separately to logs, backups, exports and saved model versions. A restored backup can reintroduce deleted rows.
+
 ### Online Backups, Security & Privacy
 
 - **Consistent WAL Backups**: Never copy a live `.sqlite` file with plain `cp` while `service.sqlite-wal` has active writers. Use SQLite's online backup API (`sqlite3 /data/service.sqlite ".backup '/backups/tiny-rec-$(date +%F).sqlite'"`), which copies consistent pages without blocking readers.
@@ -334,7 +350,7 @@ rec prune --db "$DB" --retention-days 30 --compact-audits --vacuum
 
 ## Upgrading from 0.1
 
-Tiny Rec `1.0` (and `0.2`) preserves all five `/v1/*` HTTP paths and response payloads while moving text/media embedding generation into your host publisher (`create_app` no longer accepts an `encoder=` parameter).
+Tiny Rec `1.0` (and `0.2`) preserves the five original `/v1/*` HTTP operations and response payloads while moving text/media embedding generation into your host publisher (`create_app` no longer accepts an `encoder=` parameter).
 
 1. **Back Up First**: Stop `0.1` writers and save a consistent backup of your SQLite file and `0.1` environment. Do not run `0.1` and `1.0` concurrently against the same database.
 2. **Automatic Schema Upgrade & Legacy Isolation**: Opening a `0.1` database with `1.0` adds `documents.vector_layout`, `embedding_spaces`, and adaptive learning tables automatically. Existing 384-dimensional blobs remain readable inside the isolated reserved space `__tiny_rec_legacy_384__` (which matches legacy items against each other via seed IDs and historical feedback, and permits exact idempotent retries of already-committed `0.1` text payloads at their current revision, while rejecting new `"text"` revisions with `400 vectors_required`).

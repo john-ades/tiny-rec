@@ -80,6 +80,8 @@ def initialize(path):
           actor TEXT, PRIMARY KEY(app,surface,policy_revision,version,actor));
         CREATE TABLE IF NOT EXISTS profiles (
           app TEXT, actor TEXT, revision INTEGER, PRIMARY KEY(app,actor));
+        CREATE TABLE IF NOT EXISTS erasures (
+          app TEXT PRIMARY KEY, generation INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS decisions (
           app TEXT, request_id TEXT, actor TEXT, surface TEXT, policy_revision INTEGER,
           created REAL, fingerprint TEXT, response TEXT, audit TEXT, vw_version INTEGER,

@@ -92,6 +92,16 @@ def load(db, scope, version):
     return row
 
 
+def register_readers(db, scope, version, readers):
+    """Only admit readers whose decisions still exist at publication."""
+    db.executemany(
+        f"""INSERT INTO personal_readers
+            SELECT ?,?,?,?,? WHERE EXISTS (
+                SELECT 1 FROM decisions WHERE {WHERE} AND actor=?)""",
+        ((*scope, version, actor, *scope, actor) for actor in readers),
+    )
+
+
 def supported(db, scope, version, actor):
     return (
         db.execute(
@@ -104,6 +114,22 @@ def supported(db, scope, version, actor):
 
 def arm(scope, version, actor):
     return int(digest([*scope, version, actor])[:13], 16) / 2**52 < TREATMENT
+
+
+def _manual_reader(db, scope, version, actor, meta):
+    if meta.get("reader_allowlist"):
+        return supported(db, scope, version, actor)
+    # Older manual models have no allowlist. Training required a visible
+    # impression by the cutoff. Pruning retains events, erasure removes them.
+    return (
+        db.execute(
+            f"""SELECT 1 FROM events WHERE {WHERE} AND actor=? AND effective=1
+            AND received<=? AND occurred<? AND json_extract(body,'$.action')='$visible'
+            LIMIT 1""",
+            (*scope, actor, meta["as_of"], meta["as_of"]),
+        ).fetchone()
+        is not None
+    )
 
 
 def actor_version(db, scope, version, actor, meta):
@@ -135,10 +161,13 @@ def recover(db, scope, info):
 
 def _can_enroll(db, scope, trial, actor, now):
     version = trial["version"]
+    # A personal trial stays restricted even after its last reader is erased.
     personal = db.execute(
-        f"SELECT 1 FROM personal_readers WHERE {WHERE} AND version=? LIMIT 1",
-        (*scope, version),
-    ).fetchone()
+        f"""SELECT EXISTS(SELECT 1 FROM personal_readers WHERE {WHERE} AND version=?)
+            OR (SELECT json_extract(diagnostics, '$.signals.personal')
+                FROM vw_versions WHERE {WHERE} AND version=?)""",
+        (*scope, version, *scope, version),
+    ).fetchone()[0]
     if personal and not supported(db, scope, version, actor):
         return False
     stop = now + trial["horizon"]
@@ -218,6 +247,14 @@ def plan_choice(db, scope, actor, now, strategy, info, *, pending_ops=None):
         if actual != version:
             info["reader_fallback"] = "shared"
             active = load(db, scope, actual)
+    elif meta.get("mode") == "personal" and not _manual_reader(
+        db, scope, version, actor, meta
+    ):
+        # A manual model has no separate shared version. Score only its
+        # shared features without mutating the published model or diagnostics.
+        info["reader_fallback"] = "shared"
+        meta["signals"]["personal"] = False
+        active = dict(active, diagnostics=packed(meta))
     return active, pending_ops
 
 

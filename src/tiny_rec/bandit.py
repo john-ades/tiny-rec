@@ -126,12 +126,16 @@ def train(conn, app, surface, revision, as_of, *, mode="ccb"):
     records, counts = _rewards(conn, scope, as_of)
     info = {"scope": scope, "as_of": as_of, "counts": counts, "version": None}
     info["mode"] = mode
+    readers = set()
     if mode in ("signals", "personal"):
         rows, retained = signals.examples(records, training=True)
         info["retained"] = retained
         missing = signals.shortfalls(retained)
         if missing:
             return dict(info, status="insufficient_data", train_shortfalls=missing)
+        if mode == "personal":
+            readers = {row.actor for row in rows}
+            info["reader_allowlist"] = True
         policy = learning._policy(conn, scope)
         objective = policy["objective"]["action"]
         info["signals"] = {
@@ -168,6 +172,8 @@ def train(conn, app, surface, revision, as_of, *, mode="ccb"):
         "INSERT INTO vw_versions VALUES (?,?,?,?,?,?,?)",
         (*scope, version, model, packed(info), as_of),
     )
+    if readers:
+        rollout.register_readers(conn, scope, version, readers)
     return info
 
 

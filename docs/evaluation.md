@@ -114,7 +114,7 @@ uv run --locked --group eval python -m evals report \
 Optional temporal and annotation flags:
 - `--as-of TIMESTAMP`: Upper bound on decision creation, event occurrence, and server receipt (prevents late-arriving future events from leaking into historical reconstructions).
 - `--since TIMESTAMP`: Restricts feed quality aggregation to decisions in `[since, as_of]` while using pre-`since` feeds to compute `previous_feed_overlap` and the pre-period 80% Pareto popularity head (`long_tail_visible_share`).
-- `--judgments grades.json`: Exhaustive relevance grades `{request_id: {eligible_doc_id: grade_0_to_30}}`. Every historically eligible document in an annotated request must be graded explicitly; unannotated requests may be omitted freely. Never assign grade `0` merely because an unshown item lacked user clicks.
+- `--judgments grades.json`: Exhaustive relevance grades `{request_id: {eligible_doc_id: grade_0_to_30}}`. Every historically eligible document in an annotated request must be graded explicitly; unannotated requests may be omitted freely (omit any `request_id`s belonging to actors removed via profile deletion). Never assign grade `0` merely because an unshown item lacked user clicks.
 - `--references refs.json`: External baseline orderings and preference-shift annotations per `request_id`:
   ```json
   {

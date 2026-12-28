@@ -193,6 +193,46 @@ paths:
           $ref: '#/components/responses/Conflict'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /v1/profiles:
+    delete:
+      operationId: deleteProfile
+      summary: Erase all stored profile state, history and trial enrollments for an actor
+      description: |
+        Atomically deletes the actor's profile watermark, reversible states, rolling
+        observations, confirmed outcomes, event log, issued impressions, recorded
+        decisions, personal model allowlist entries and active trial enrollments
+        within the authenticated app namespace. User and guest actors with the same
+        ID remain isolated. Deleting an unknown or already-deleted actor is idempotent
+        and returns 200 with deleted set to false.
+      parameters:
+        - name: kind
+          in: query
+          required: true
+          description: Actor identity namespace (user or guest).
+          schema:
+            type: string
+            enum: [user, guest]
+        - name: id
+          in: query
+          required: true
+          description: Host actor identifier within the chosen kind.
+          schema:
+            $ref: '#/components/schemas/Id'
+      responses:
+        '200':
+          description: Actor erasure committed (or actor had no stored state).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileDeleteResponse'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 components:
   securitySchemes:
     appBearer:
@@ -279,6 +319,14 @@ components:
           type: string
         message:
           type: string
+    ProfileDeleteResponse:
+      type: object
+      additionalProperties: false
+      required: [deleted]
+      properties:
+        deleted:
+          type: boolean
+          description: True if stored rows existed for this actor and were removed.
     Actor:
       type: object
       additionalProperties: false

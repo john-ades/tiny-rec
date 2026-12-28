@@ -136,6 +136,27 @@ def main(argv=None):
         action="store_true",
         help="report counts without modifying the database",
     )
+    erase = cmds.add_parser(
+        "delete-profile",
+        help="erase all stored profile state, events, decisions, and trial enrollments for an actor",
+    )
+    db_arg(erase)
+    erase.add_argument("--app", required=True)
+    erase.add_argument(
+        "--actor",
+        required=True,
+        help="qualified user or guest ID, e.g. user:ada or guest:anon-1",
+    )
+    erase.add_argument(
+        "--vacuum",
+        action="store_true",
+        help="checkpoint WAL and VACUUM the database file after erasure",
+    )
+    erase.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="report per-table row counts without modifying the database",
+    )
     coverage = cmds.add_parser(
         "coverage", help="attest complete telemetry for a closed interval"
     )
@@ -196,6 +217,21 @@ def main(argv=None):
             host=args.host,
             port=args.port,
         )
+        return 0
+    if cmd == "delete-profile":
+        from .maintenance import delete_profile
+
+        try:
+            result = delete_profile(
+                args.db,
+                app=args.app,
+                actor=args.actor,
+                vacuum=args.vacuum,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            cli.error(str(exc))
+        print(json.dumps(result, indent=2, allow_nan=False))
         return 0
     if cmd == "prune":
         from .maintenance import prune
