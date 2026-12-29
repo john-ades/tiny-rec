@@ -10,6 +10,7 @@ Visit [127.0.0.1:8765](http://127.0.0.1:8765/). No separate Tiny Rec server, cre
 
 - Use **Sign out** under your name to create another profile. The same display name can be used in each app. Signing out leaves the account intact.
 - Change **Preferences** to try different starting interests without erasing your activity. **New picks** requests a fresh slate. Tiny Rec explores, so identical preferences can still produce different orders.
+- Open a recipe or rate a track, then return to **Discover**. A **Via** badge on a related recommendation names a connection such as a recipe tag, chef, artist or shared album. Open that card to see the same explanation beside its personalization score.
 - To keep another independent database, run `uv run --locked python -m simulations --data .tiny-rec/another-demo --port 8766`. Cookies are shared across ports on the same host, so use a separate browser profile to run both at once.
 - The first launch downloads the catalogs. [The loaders](sources.py) verify pinned archives by SHA-256. The museum API response is cached on first use. Recipe and boutique photos are cached at startup, and the gallery fetches images as you browse. A missing image falls back to an illustration. Once the catalog files are cached, ranking and search work offline. Keep the directory private. It holds the original files, local password hashes, sessions, choices and activity.
 - Stop the process with Ctrl+C. Run the same command again to pick up the same profiles. The default path is `.tiny-rec/simulations/` relative to the checkout.
@@ -50,15 +51,15 @@ Imported profiles cannot sign in. For a collection without user-level histories,
 
 [The host](app.py) uses a private SQLite file and [the in-process Tiny Rec engine](recommender.py). Each simulation has its own app namespace. The browser gets its own account, display fields, impression tokens, personal feedback counts and the app’s model status. Local demo tables and the event ledger share a transaction. The simulations run from the checkout and call Tiny Rec's catalog, policy, recommendation and event operations directly in-process.
 
-1. The host publishes two separate signals. `content-v1` describes catalog attributes. `audience-v1` measures similarity between groups of raters or customers, where available. The initial ranking weights content four times as heavily as audience. Preferences supply one temporary content vector per checked option. Opening and rating items add evidence for both signals.
+1. Preferences supply one temporary `content-v1` vector per checked option. After you open, read or rate an item, the host can also use `audience-v1` for shared audiences and `relations-v1` for paths through catalog entities. The default weights are 4 for content, 1 for audience and 2 for relationships. Only comparable signals enter each score. The host derives links from the cached catalogs, including skills, tools, tags and co-visited web sections. Personal activity stays in the event ledger.
 2. Discovery requests up to 12 items, excluding explicit dislikes. Search matches all case- and accent-insensitive query terms against catalog fields. Full multiword commands such as `git log` narrow to an exact guide when available. Only matching IDs enter the ranking call. For catalogs larger than 144 items, search returns up to 48 personalized matches and shows the total. Both screens render the returned order and use the same surface, so opening a search result can change your home page.
-3. **Personalization score** is Tiny Rec’s stored content prior for that decision multiplied by 100 and rounded. It ranges from −100 to +100. Zero means no net evidence. This similarity signal does not predict a probability. The score is separate from community ratings. Diversity and exploration also affect order.
+3. **Personalization score** is Tiny Rec’s stored prior for that decision multiplied by 100 and rounded. It ranges from −100 to +100. Zero means no net evidence. This similarity signal does not predict a probability. The score is separate from community ratings. Diversity and exploration also affect order. Discover and search cards show a **Via** badge only for positive scores with a named positive graph contribution. The linked detail page keeps that decision’s score and explanation even after later feedback.
 4. The browser reports a card display when at least 35% is in view, a separate open on the detail page, and a read after eight visible seconds. Opens and reads contribute 0.28 and 0.22 once per item per 24-hour evidence window. A display alone has no preference weight.
 5. A rating replaces the implicit contribution until cleared. Recipe stars map to −1, −0.5, 0, 0.65 and 1. Restaurant ratings map to −1, 0 and 1. MovieLens uses half-star steps from 0.5 to 5, with 3 neutral. The other hosts use a pair of labeled buttons with weights −1 and +1. Clearing a rating restores any still-active implicit signal. In **Activity**, the score stays tied to the original decision and a rating edit is organic. No causal outcome is inferred.
 
 ## Learning from displays
 
-Use the apps normally. Open **Activity** to see your counts and the app’s model status. The panel updates while decisions are pending. Each app learns independently from its own discovery and search results on the `discover` surface, policy revision 2. Existing accounts keep their choices and history. The first launch updates the catalog and leaves old decisions and ratings under their original policy. Imported histories and old impressions supply no training examples.
+Use the apps normally. Open **Activity** to see your counts and the app’s model status. The panel updates while decisions are pending. Each app learns independently from its own discovery and search results on the `discover` surface. Fresh catalogs and upgrades from policy revision 1 use revision 2. Apps already using a vector-only revision 2 publish the graph policy at revision 3 to preserve the original policy for pending feedback. Existing accounts keep their choices and history. Imported histories and old impressions supply no training examples.
 
 A card counts once when it first becomes visible. A new positive rating from that card must still be positive five minutes later. This means 4–5 stars for recipes, 2 for restaurants, at least 3½ stars for movies or the positive button elsewhere. A clear or downgrade within the window can undo credit. A fully observed opportunity without a linked success can supply a negative. A pre-existing like or a new positive from Activity cannot earn credit. These counts describe associations with displayed picks. They cannot establish how many ratings a recommendation caused.
 
@@ -73,14 +74,19 @@ The candidate stays inactive until you promote it. From the checkout, replace `r
 ```sh
 DB=.tiny-rec/simulations/simulations.sqlite
 APP=recipes
-uv run --locked tiny-rec versions --model vw --db "$DB" --app "$APP" --surface discover --revision 2
+REVISION=$(uv run --locked python -c '
+import sqlite3, sys
+from simulations.recommender import active_revision
+print(active_revision(sqlite3.connect(sys.argv[1]), sys.argv[2]))
+' "$DB" "$APP")
+uv run --locked tiny-rec versions --model vw --db "$DB" --app "$APP" --surface discover --revision "$REVISION"
 ```
 
 Use the candidate’s `as_of` timestamp for `CUT`. Once there are later completed windows, set `END` to a later cutoff and compare the model with the fixed weights and individual signals.
 
 ```sh
 uv run --locked --group eval python -m evals signals --db "$DB" --app "$APP" \
-  --surface discover --revision 2 --train-end "$CUT" --as-of "$END"
+  --surface discover --revision "$REVISION" --train-end "$CUT" --as-of "$END"
 ```
 
 The host never replaces the first candidate automatically. To fit another version, use `tiny-rec train` with the same scope, `--model vw` and `--vw-mode signals`. See [held-out checks](../docs/evaluation.md#test-retrieval-signals) and [manual promotion and rollback](../docs/operations.md#train-and-activate-a-model). Keep the default ranking until you have enough independent evidence to justify a change.

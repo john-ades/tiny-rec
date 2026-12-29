@@ -24,12 +24,14 @@ from weakref import WeakKeyDictionary
 
 import numpy as np
 
-from . import feed, learning, ranking, retrieval, rollout, routing, vectors
+from . import feed, graph, learning, ranking, retrieval, rollout, routing, vectors
 from .store import Connection, digest, packed
 
 EVIDENCE_WINDOW = 24 * 3600
 DECISION_TTL = 24 * 3600
+EDGE_TOMBSTONE_TTL = 30 * 86400
 MAX_CHANGELOG = 4096
+EDGES_CHANGED = "\x00edges"
 DELTA_FLOOR = 512
 DELTA_RATIO = 0.02
 VectorDType = Literal["float16", "float32"]
@@ -347,19 +349,92 @@ def profile(db, app, actor, surface, policy, now):
     return {doc: min(1.0, max(-1.0, w)) for doc, w in weights.items()}, hidden
 
 
-def validated(db, app, parts, *, register=False):
+def validated(db, app, parts, *, register=False, source_id=None):
     try:
-        blocks = vectors.parse(parts)
+        blocks = vectors.parse(parts, is_seed=not register, source_id=source_id)
         vectors.check_spaces(db, app, blocks, register=register)
         return blocks
     except vectors.IncompatibleSpace as exc:
         raise Failure(400, "incompatible_space", str(exc)) from None
+    except vectors.InvalidEdge as exc:
+        raise Failure(400, "invalid_edge", str(exc)) from None
     except (ValueError, TypeError, OverflowError, KeyError):
         raise Failure(
             400,
             "invalid_vector",
             "Supply finite nonzero rows or matching sparse coordinates and weights.",
         ) from None
+
+
+def _trim_change_logs(db, app, generation):
+    for table in ("catalog_changes", "graph_changes"):
+        db.execute(
+            f"DELETE FROM {table} WHERE app=? AND generation<=?",
+            (app, generation - MAX_CHANGELOG),
+        )
+
+
+def _catalog_change(db, app, doc, edges=(), now=None):
+    generation = db.execute(
+        """INSERT INTO catalogs VALUES (?,1) ON CONFLICT(app)
+           DO UPDATE SET generation=generation+1 RETURNING generation""",
+        (app,),
+    ).fetchone()[0]
+    db.execute(
+        "INSERT OR REPLACE INTO catalog_changes VALUES (?,?,?)",
+        (app, generation, doc),
+    )
+    if edges:
+        db.executemany(
+            "INSERT INTO graph_changes VALUES (?,?,?,?,?,?)",
+            ((app, generation, *key) for key in edges),
+        )
+    if generation % 256 == 0:
+        _trim_change_logs(db, app, generation)
+        # Dead rows have already been removed from traversal. Dropping their
+        # revision guard requires no graph replay or extra generation.
+        cutoff = (time.time() if now is None else float(now)) - EDGE_TOMBSTONE_TTL
+        db.execute(
+            "DELETE FROM graph_edges WHERE app=? AND alive=0 AND deleted_at<=?",
+            (app, cutoff),
+        )
+
+
+_WRITE_EDGES = """INSERT OR REPLACE INTO graph_edges
+    (app,space,source_id,relation,target_id,revision,fingerprint,weight,reverse_weight,alive,origin,deleted_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"""
+
+
+def _sync_inline(db, app, doc, revision, graphs):
+    """Replace just the document-owned triples. Standalone tombstones also own their key."""
+    desired = {
+        (space, doc, relation, target): (w, rw)
+        for space, block in graphs.items()
+        for (relation, target), (w, rw) in block.edges.items()
+    }
+    removed = []
+    for space, relation, target, origin in db.execute(
+        "SELECT space,relation,target_id,origin FROM graph_edges WHERE app=? AND source_id=?",
+        (app, doc),
+    ):
+        key = (space, doc, relation, target)
+        if origin == "edge":
+            desired.pop(key, None)
+        elif key not in desired:
+            removed.append(key)
+    db.executemany(
+        """DELETE FROM graph_edges WHERE app=? AND space=? AND source_id=?
+           AND relation=? AND target_id=? AND origin='doc'""",
+        ((app, *key) for key in removed),
+    )
+    db.executemany(
+        _WRITE_EDGES,
+        (
+            (app, *key, revision, digest([False, w, rw]), w, rw, 1, "doc", None)
+            for key, (w, rw) in desired.items()
+        ),
+    )
+    return [*removed, *desired]
 
 
 @dataclass(frozen=True, slots=True)
@@ -376,11 +451,13 @@ class CatalogSegment:
     cluster_vocab: tuple[str, ...]
     cluster_codes: np.ndarray
     tag_postings: dict[tuple[str, str], np.ndarray]
+    graph_rows: dict[str, np.ndarray]
     spaces: dict[str, tuple[str, int]]
     indexes: dict[str, retrieval.Index]
     vector_dtype: VectorDType
     space_has_public: frozenset[str] = field(init=False)
     public_counts: dict[str, int] = field(init=False)
+    public_tagged: bool = field(init=False)
 
     def __post_init__(self):
         # Counts let a delta remove the last public member of a space without
@@ -393,6 +470,12 @@ class CatalogSegment:
         }
         object.__setattr__(self, "public_counts", counts)
         object.__setattr__(
+            self,
+            "public_tagged",
+            bool(self.cluster_vocab)
+            and not np.any(self.public_mask & (self.cluster_codes < 0)),
+        )
+        object.__setattr__(
             self, "space_has_public", frozenset(s for s in counts if counts[s])
         )
 
@@ -403,21 +486,28 @@ def _decode_meta(raw: bytes) -> dict:
 
 
 class _DocSpaces(Mapping):
-    __slots__ = ("_row", "_segment")
+    __slots__ = ("_graphs", "_row", "_segment")
 
-    def __init__(self, segment, row):
+    def __init__(self, segment, row, graphs=None):
         self._segment = segment
         self._row = row
+        self._graphs = graphs or None
 
     def __iter__(self):
         for space, index in self._segment.indexes.items():
             if index.has_doc_row(self._row):
                 yield space
+        if self._graphs:
+            for space in self._graphs:
+                if space in self:
+                    yield space
 
     def __len__(self):
         return sum(1 for _ in self)
 
     def __contains__(self, space):
+        if self._graphs and space in self._graphs:
+            return self._graphs[space].vertex(self._segment.ids[self._row]) is not None
         index = self._segment.indexes.get(space)
         return index is not None and index.has_doc_row(self._row)
 
@@ -425,12 +515,19 @@ class _DocSpaces(Mapping):
         if (
             type(self) is type(other)
             and self._segment is other._segment
+            and self._graphs is other._graphs
             and self._row == other._row
         ):
             return True
         return super().__eq__(other)
 
     def _lookup(self, space):
+        if self._graphs and space in self._graphs:
+            index = self._graphs[space]
+            code = index.vertex(self._segment.ids[self._row])
+            if code is None:
+                raise KeyError(space)
+            return index, code
         index = self._segment.indexes[space]
         pos = index.pos_of(self._row)
         if pos < 0:
@@ -447,15 +544,24 @@ class DocBlocksView(_DocSpaces):
 
 
 class DocCentersView(_DocSpaces):
-    __slots__ = ()
+    __slots__ = ("_centers",)
 
     def __getitem__(self, space):
+        if self._graphs and space in self._graphs:
+            # Pairwise shortlist comparisons reuse this view across slots.
+            # Never retain per-document dictionaries on the catalog itself.
+            if not hasattr(self, "_centers"):
+                self._centers = {}
+            if space not in self._centers:
+                index, pos = self._lookup(space)
+                self._centers[space] = index.get_center(pos)
+            return self._centers[space]
         index, pos = self._lookup(space)
         return index.get_center(pos)
 
 
 class DocView(Mapping):
-    __slots__ = ("_extra", "_row", "_segment")
+    __slots__ = ("_extra", "_graphs", "_row", "_segment")
     _keys = (
         "id",
         "revision",
@@ -467,10 +573,11 @@ class DocView(Mapping):
         "center",
     )
 
-    def __init__(self, segment, row, extra=None):
+    def __init__(self, segment, row, extra=None, graphs=None):
         self._segment = segment
         self._row = row
         self._extra = extra
+        self._graphs = graphs or None
 
     def __iter__(self):
         yield from self._keys
@@ -488,6 +595,7 @@ class DocView(Mapping):
         if isinstance(other, DocView):
             return (
                 self._segment is other._segment
+                and self._graphs is other._graphs
                 and self._row == other._row
                 and self._extra == other._extra
             )
@@ -511,9 +619,9 @@ class DocView(Mapping):
             value = float(seg.published[row])
             return None if math.isnan(value) else value
         if key == "blocks":
-            return DocBlocksView(seg, row)
+            return DocBlocksView(seg, row, self._graphs)
         if key == "center":
-            return DocCentersView(seg, row)
+            return DocCentersView(seg, row, self._graphs)
         if self._extra is not None:
             return self._extra[key]
         raise KeyError(key)
@@ -543,7 +651,7 @@ class CatalogDocsMapping(Mapping):
         pair = self._catalog.lookup(key)
         if pair is None:
             raise KeyError(key)
-        return DocView(*pair)
+        return DocView(*pair, graphs=self._catalog.graphs)
 
 
 class CatalogDocSequence(Sequence):
@@ -573,7 +681,12 @@ class CatalogDocSequence(Sequence):
             index = seg.indexes.get(space)
             if index is None:
                 continue
-            if isinstance(index, retrieval.CompositeSpaceIndex):
+            if index.kind == "graph":
+                if retrieval._graph_matches_all(self, index) or len(
+                    index.matching(self._rows)
+                ):
+                    result.add(space)
+            elif isinstance(index, retrieval.CompositeSpaceIndex):
                 # Stop at the first hit and bound the temporary position arrays
                 # even if only a late delta row contains the space.
                 for start in range(0, len(self), retrieval.TILE):
@@ -591,9 +704,9 @@ class CatalogDocSequence(Sequence):
         if not len(rows) or not len(codes):
             return np.empty(0, dtype=np.intp)
         seg = self._segment
-        if not isinstance(seg, Catalog) and self.is_public_full and len(rows) == seg.n:
-            return codes
         base, delta = (seg.base, seg.delta) if isinstance(seg, Catalog) else (seg, None)
+        if delta is None and self.is_public_full and len(rows) == base.n:
+            return codes
         width = base.n + (delta.n if delta else 0)
         # A single inverse wins for broad postings, especially when the merge
         # would require ID comparisons instead of integer searchsorted.
@@ -662,12 +775,14 @@ class CatalogDocSequence(Sequence):
             )
         row = int(self._rows[index])
         seg = self._segment
+        graphs = None
         if isinstance(seg, Catalog):
+            graphs = seg.graphs
             seg, row = seg.resolve(row)
         extra = None
         if self._popularity is not None:
             extra = {"popularity": self._popularity.get(seg.ids[row], 0)}
-        return DocView(seg, row, extra)
+        return DocView(seg, row, extra, graphs)
 
 
 class PublicSetView(AbstractSet):
@@ -751,9 +866,27 @@ class Catalog:
     public_rows: np.ndarray
     public_digest: str
     space_has_public: frozenset[str]
+    graph_state: graph.GraphState
+    document_generation: int
+
+    @property
+    def graphs(self):
+        return self.graph_state.indexes
 
     @classmethod
-    def create(cls, app, generation, base, alive, masked, delta):
+    def create(
+        cls,
+        app,
+        generation,
+        base,
+        alive,
+        masked,
+        delta,
+        graph_state,
+        *,
+        document_generation=None,
+    ):
+        graphs = graph_state.indexes
         alive.flags.writeable = masked.flags.writeable = False
         spaces, indexes = base.spaces, base.indexes
         public_spaces = base.space_has_public
@@ -789,6 +922,12 @@ class Catalog:
                 )
                 for space in spaces
             }
+        if graphs:
+            indexes = {**indexes, **graphs}
+            spaces = {**spaces, **dict.fromkeys(graphs, ("graph", 0))}
+            public_spaces = public_spaces.union(
+                s for s, index in graphs.items() if index.public_count
+            )
         return cls(
             generation,
             base,
@@ -800,6 +939,8 @@ class Catalog:
             _merged_rows(base, masked, delta, public=True),
             digest(["__public__", app, generation]),
             public_spaces,
+            graph_state,
+            generation if document_generation is None else document_generation,
         )
 
     @property
@@ -809,7 +950,7 @@ class Catalog:
     @property
     def segment(self):
         # Let the common, compacted case use the physical segment directly.
-        return self if self.delta or len(self.masked) else self.base
+        return self if self.delta or len(self.masked) or self.graphs else self.base
 
     @property
     def public(self):
@@ -846,9 +987,29 @@ class Catalog:
         seg, row = pair
         return row if seg is self.base else ~row
 
-    def select(self, allowed, hidden):
+    def select(self, allowed, hidden, tags=None):
         """Keep filtered requests in document ID order with only a row array."""
-        if isinstance(allowed, PublicSetView):
+        if isinstance(allowed, PublicSetView) and tags:
+            public = self.public_docs
+            matched = None
+            for name, values in sorted(tags.items()):
+                labels = [values] if isinstance(values, str) else values
+                postings = [public.tag_positions(name, v) for v in labels]
+                union = np.unique(np.concatenate(postings))
+                matched = (
+                    union
+                    if matched is None
+                    else np.intersect1d(matched, union, assume_unique=True)
+                )
+                if not len(matched):
+                    break
+            assert matched is not None
+            if hidden:
+                matched = np.setdiff1d(
+                    matched, public.positions(hidden), assume_unique=True
+                )
+            rows = self.public_rows[matched]
+        elif isinstance(allowed, PublicSetView):
             if not hidden:
                 return self.public_docs
             excluded = self.public_docs.positions(hidden)
@@ -891,6 +1052,7 @@ def _load_segment(
     common_metadata = {}
     vocab = {}
     tags = defaultdict(lambda: array("i"))
+    graph_rows = defaultdict(lambda: array("i"))
     sizes: dict[str, retrieval.SpaceSize] = {}
     # A single update fits in one row. Stream larger batches in two passes
     # so even 4,096 very large BLOBs never coexist in Python memory.
@@ -909,6 +1071,8 @@ def _load_segment(
         published.append(np.nan if r["published"] is None else r["published"])
         lengths.append(r["length"])
         body = json.loads(r["body"])
+        for space in body.get("graph_spaces", ()):
+            graph_rows[space].append(row)
         public.append(body.get("visibility") == "public")
         meta = body.get("metadata")
         blob = packed(meta).encode() if meta else None
@@ -966,6 +1130,7 @@ def _load_segment(
         cluster_vocab=tuple(vocab),
         cluster_codes=_column(codes, np.int32),
         tag_postings={key: _column(rows, np.int32) for key, rows in tags.items()},
+        graph_rows={key: _column(rows, np.int32) for key, rows in graph_rows.items()},
         spaces={name: (size.kind, size.width) for name, size in sizes.items()},
         # Only full loads and compactions train a partition. Live updates
         # remain directly searchable in a small, unpartitioned delta.
@@ -1027,6 +1192,7 @@ def _carry_delta(old, fresh, changed):
     codes = np.full(n, -1, np.int32)
     vocab = {}
     tags = {}
+    graph_rows = {}
     for src, selected in ((old, keep), (fresh, np.arange(fresh.n, dtype=np.int32))):
         if not len(selected):
             continue
@@ -1050,13 +1216,14 @@ def _carry_delta(old, fresh, changed):
                         src.cluster_vocab[code], len(vocab)
                     )
             codes[target] = translate[selected_codes]
-        for key, postings in src.tag_postings.items():
-            moved = remap[postings]
-            moved = moved[moved >= 0]
-            if len(moved):
-                if key in tags:
-                    moved = np.sort(np.concatenate((tags[key], moved)))
-                tags[key] = _column(moved, np.int32)
+        for source, output in ((src.tag_postings, tags), (src.graph_rows, graph_rows)):
+            for key, postings in source.items():
+                moved = remap[postings]
+                moved = moved[moved >= 0]
+                if len(moved):
+                    if key in output:
+                        moved = np.sort(np.concatenate((output[key], moved)))
+                    output[key] = _column(moved, np.int32)
 
         for space, index in src.indexes.items():
             pos, dest = selected, target
@@ -1095,13 +1262,47 @@ def _carry_delta(old, fresh, changed):
         cluster_vocab=tuple(vocab),
         cluster_codes=_column(codes, np.int32),
         tag_postings=tags,
+        graph_rows=graph_rows,
         spaces={name: (size.kind, size.width) for name, size in sizes.items()},
         indexes={name: builder.finish() for name, builder in builders.items()},
         vector_dtype=old.vector_dtype,
     )
 
 
-def _advance(db, app, cached, generation):
+def _hybrid_ivf_changed(base, masked, delta, ivf_min_docs):
+    """A new training sample can change every IVF list after compaction."""
+    additions = delta.indexes if delta else {}
+    for space in base.indexes.keys() | additions.keys():
+        old, new = base.indexes.get(space), additions.get(space)
+        if not isinstance(old or new, retrieval.DenseIndex):
+            continue
+        removed = masked
+        if old is None:
+            removed = masked[:0]
+        elif old.doc_to_pos is not None:
+            removed = old.doc_to_pos[masked]
+            removed = removed[removed >= 0]
+        if not len(removed) and new is None:
+            continue
+        if old is not None and old.ivf is not None:
+            return True
+        # A previously unpartitioned space may cross the threshold or lose
+        # its last multi-part row. Avoid compacting mixed-part spaces.
+        if new is not None and new.starts is not None:
+            continue
+        count = new.doc_count if new else 0
+        if old is not None:
+            count += old.doc_count - len(removed)
+            if old.starts is not None:
+                extra = (old.ends[removed] - old.starts[removed] - 1).sum()
+                if len(old.matrix) - old.doc_count > extra:
+                    continue
+        if count >= ivf_min_docs:
+            return True
+    return False
+
+
+def _advance(db, app, cached, generation, ivf_min_docs):
     """Return None if the change log cannot prove continuity or we need compaction."""
     gap = generation - cached.generation
     if not 0 < gap <= MAX_CHANGELOG:
@@ -1118,21 +1319,56 @@ def _advance(db, app, cached, generation):
     ):
         return None
     changed = {row[1] for row in rows}
+    edges = EDGES_CHANGED in changed
+    if (
+        edges
+        and not db.execute(
+            "SELECT 1 FROM documents WHERE app=? AND id=?", (app, EDGES_CHANGED)
+        ).fetchone()
+    ):
+        changed.remove(EDGES_CHANGED)
     base = cached.base
     touched = changed.union(cached.delta.ids if cached.delta else ())
     # Previously deleted base rows also count, bounding a delete-only workload.
     touched.update(base.ids[i] for i in cached.masked)
     if len(touched) > max(DELTA_FLOOR, int(DELTA_RATIO * base.n)):
         return None
-    masked = np.fromiter(
-        (base.id_to_row[k] for k in touched if k in base.id_to_row), np.int32
+    if changed:
+        masked = np.fromiter(
+            (base.id_to_row[k] for k in touched if k in base.id_to_row), np.int32
+        )
+        masked.sort()
+        alive = cached.base_alive.copy()
+        alive[masked] = False
+        fresh = _load_segment(db, app, base.vector_dtype, changed)
+        delta = _carry_delta(cached.delta, fresh, changed)
+    else:
+        masked, alive, delta = cached.masked, cached.base_alive, cached.delta
+    state = cached.graph_state
+    if (
+        edges
+        or state.indexes
+        or db.execute(
+            "SELECT 1 FROM embedding_spaces WHERE app=? AND kind='graph' LIMIT 1",
+            (app,),
+        ).fetchone()
+    ):
+        state = graph.advance(db, app, cached, generation, changed, masked, delta)
+        if state is None:
+            return None
+        # Keep graph-only edits incremental. When the dense population itself
+        # changes, querying stale centroids plus unconditional delta proposals
+        # could give a different hybrid slate than a newly opened reader.
+        if (
+            state.indexes
+            and (len(masked) or delta is not None)
+            and _hybrid_ivf_changed(base, masked, delta, ivf_min_docs)
+        ):
+            return None
+    return Catalog.create(
+        app, generation, base, alive, masked, delta, state,
+        document_generation=generation if changed else cached.document_generation,
     )
-    masked.sort()
-    alive = cached.base_alive.copy()
-    alive[masked] = False
-    fresh = _load_segment(db, app, base.vector_dtype, changed)
-    delta = _carry_delta(cached.delta, fresh, changed)
-    return Catalog.create(app, generation, base, alive, masked, delta)
 
 
 def _watermarks(db, scope, actor, now, request_id, popular_since, inventory):
@@ -1250,21 +1486,67 @@ class Engine:
     def delete_profile(self, db, app: str, actor: Mapping[str, str]) -> dict[str, bool]:
         return delete_profile(db, app, actor)
 
+    def edges(self, db, app: str, body: Mapping, now: float | None = None) -> dict:
+        """Validate the entire batch before writing, even for embedded callers."""
+        try:
+            space, edges = vectors.edge_batch(body)
+        except vectors.InvalidEdge as exc:
+            raise Failure(400, "invalid_edge", str(exc)) from None
+        except vectors.IncompatibleSpace as exc:
+            raise Failure(400, "incompatible_space", str(exc)) from None
+        registered = db.execute(
+            "SELECT kind,width FROM embedding_spaces WHERE app=? AND space=?",
+            (app, space),
+        ).fetchone()
+        if space == vectors.LEGACY or registered and tuple(registered) != ("graph", 0):
+            raise Failure(
+                400,
+                "incompatible_space",
+                "Unknown space or incompatible representation or dimension.",
+            )
+        ts = time.time() if now is None else float(now)
+        applied = []
+        for source, relation, target, revision, deleted, w, rw in edges:
+            key = (app, space, source, relation, target)
+            fp = digest([deleted, w, rw])
+            previous = db.execute(
+                """SELECT revision,fingerprint FROM graph_edges
+                   WHERE app=? AND space=? AND source_id=? AND relation=? AND target_id=?""",
+                key,
+            ).fetchone()
+            if not same_revision(previous, revision, fp):
+                deleted_at = ts if deleted else None
+                applied.append(
+                    (*key, revision, fp, w, rw, int(not deleted), "edge", deleted_at)
+                )
+        if applied:
+            if registered is None:
+                db.execute(
+                    "INSERT INTO embedding_spaces VALUES (?,?,'graph',0)", (app, space)
+                )
+            db.executemany(_WRITE_EDGES, applied)
+            _catalog_change(db, app, EDGES_CHANGED, (row[1:5] for row in applied), ts)
+        return {
+            "space_id": space,
+            "applied": len(applied),
+            "unchanged": len(edges) - len(applied),
+        }
+
     def document(self, db, app, doc, revision, body, now=None):
         old = db.execute(
-            "SELECT revision,fingerprint FROM documents WHERE app=? AND id=?",
+            "SELECT revision,fingerprint,body FROM documents WHERE app=? AND id=?",
             (app, doc),
         ).fetchone()
         fingerprint = digest(body)
         if same_revision(old, revision, fingerprint):
             return {"revision": revision}
+        ts = time.time() if now is None else float(now)
         blob, layout, attributes = None, None, None
+        graphs = {}
         if body:
             # The host owns the original parts. The fingerprint still covers
             # the entire write, including the unnormalized inputs.
-            attributes = packed(
-                {k: body[k] for k in ("visibility", "metadata") if k in body}
-            )
+            attrs = {k: body[k] for k in ("visibility", "metadata") if k in body}
             parts = body["parts"]
             if any(isinstance(p, dict) and "text" in p for p in parts):
                 raise Failure(
@@ -1272,10 +1554,16 @@ class Engine:
                     "vectors_required",
                     "Encode text in the host and publish vector parts at a higher revision.",
                 )
-            blob, layout = vectors.encode(validated(db, app, parts, register=True))
+            blocks = validated(db, app, parts, register=True, source_id=doc)
+            graphs = {s: b for s, b in blocks.items() if b.kind == "graph"}
+            if graphs:
+                # Empty graph parts still participate in fusion, even with no edges.
+                attrs["graph_spaces"] = sorted(graphs)
+            attributes = packed(attrs)
+            blob, layout = vectors.encode(blocks)
             db.execute(
                 "INSERT OR IGNORE INTO published VALUES (?,?,?)",
-                (app, doc, time.time() if now is None else now),
+                (app, doc, ts),
             )
         db.execute(
             """INSERT OR REPLACE INTO documents (app,id,revision,fingerprint,body,vectors,length,vector_layout) VALUES (?,?,?,?,?,?,?,?)""",
@@ -1290,20 +1578,10 @@ class Engine:
                 layout,
             ),
         )
-        generation = db.execute(
-            """INSERT INTO catalogs VALUES (?,1) ON CONFLICT(app)
-                      DO UPDATE SET generation=generation+1 RETURNING generation""",
-            (app,),
-        ).fetchone()[0]
-        db.execute(
-            "INSERT OR REPLACE INTO catalog_changes VALUES (?,?,?)",
-            (app, generation, doc),
-        )
-        if generation % 256 == 0:
-            db.execute(
-                "DELETE FROM catalog_changes WHERE app=? AND generation<=?",
-                (app, generation - MAX_CHANGELOG),
-            )
+        changes = ()
+        if graphs or old and old["body"] and "graph_spaces" in json.loads(old["body"]):
+            changes = _sync_inline(db, app, doc, revision, graphs)
+        _catalog_change(db, app, doc, changes, ts)
         return {"revision": revision}
 
     def _pending_catalog(self, db, app):
@@ -1370,7 +1648,7 @@ class Engine:
                         del pending
                 snapshot = cached
                 if cached is not None and cached.generation != generation:
-                    snapshot = _advance(db, app, cached, generation)
+                    snapshot = _advance(db, app, cached, generation, self.ivf_min_docs)
                 if snapshot is None:
                     del cached
                     if not private:
@@ -1385,6 +1663,7 @@ class Engine:
                         np.ones(base.n, bool),
                         np.empty(0, np.int32),
                         None,
+                        graph.load(db, app, base),
                     )
                 if not private:
                     self.cache[app] = snapshot
@@ -1395,10 +1674,10 @@ class Engine:
                 if own_snapshot:
                     db.rollback()
 
-    def _filtered_digest(self, snapshot, docs, hidden):
+    def _filtered_digest(self, snapshot, docs, hidden, tags=None):
         # Retain only hashes. A warm public request with hides can reuse the
         # exact digest of the sorted eligible IDs without scanning the catalog.
-        key = digest([snapshot.public_digest, sorted(hidden)])
+        key = digest([snapshot.public_digest, sorted(hidden), tags])
         cached = self._filtered_digests.get(key)
         if cached is not None:
             return cached
@@ -1413,29 +1692,43 @@ class Engine:
             self._filtered_digests[key] = value
         return value
 
-    def _inventory_plan(self, db, app, snapshot, docs, options, public_scope, hidden):
+    def _inventory_plan(
+        self, db, app, snapshot, docs, options, public_scope, hidden, tags=None
+    ):
         # A rolled-back generation can be reused. Keep provisional labels
         # and digests out of both process caches.
         committed = self.cache.get(app) is snapshot
         subsets = self.groups if committed else {}
-        if public_scope:
+        if public_scope and not tags:
             public = snapshot.public
             dropped = sorted(i for i in hidden if i in public)
             if 10 * len(dropped) <= len(public):
+                generation, public_digest = snapshot.generation, snapshot.public_digest
+                # Edges cannot change a fully host-labeled inventory. Reuse
+                # its historical IDs, revisions, labels and publication dates
+                # across standalone edge refreshes of this document snapshot.
+                if (
+                    options.cluster_field == "cluster"
+                    and snapshot.public_rows is snapshot.base.public_rows
+                    and snapshot.base.public_tagged
+                    and snapshot.document_generation != generation
+                ):
+                    generation = snapshot.document_generation
+                    public_digest = digest(["__public__", app, generation])
                 return feed.InventoryPlan(
                     db,
                     app,
                     docs,
-                    snapshot.generation,
+                    generation,
                     options,
                     self.base_groups if committed else {},
-                    snapshot.public_digest,
+                    public_digest,
                     subsets=subsets,
                     public_docs=snapshot.public_docs,
                     dropped=dropped,
                 )
         ids_digest = (
-            self._filtered_digest(snapshot, docs, hidden)
+            self._filtered_digest(snapshot, docs, hidden, tags)
             if public_scope and committed
             else None
         )
@@ -1502,7 +1795,8 @@ class Engine:
                 "This decision expired or a selected item changed eligibility or revision.",
             )
         # Never write per-actor history into the shared catalog cache.
-        docs = snapshot.select(allowed, hidden)
+        tags = scope.get("tags")
+        docs = snapshot.select(allowed, hidden, tags)
         options = feed.Settings(**policy.get("feed", {}))
         exp = feed.experiment(policy, app, actor, surface)
         control = exp["control"] if exp and exp["arm"] == "control" else None
@@ -1514,7 +1808,11 @@ class Engine:
 
         def add(blocks, weight, centers=None):
             for space, block in blocks.items():
-                if options.space_weights and space not in options.space_weights:
+                if (
+                    not block.rows
+                    or options.space_weights
+                    and space not in options.space_weights
+                ):
                     continue
                 rows = (
                     [centers[space]]
@@ -1548,10 +1846,35 @@ class Engine:
         for k, weight in sorted(weights.items()):
             if weight < 0 and k in source_ids:
                 add(catalog[k]["blocks"], weight)
-        seed_ids = set(body.get("seed_document_ids", [])) & source_ids
+        requested = set(body.get("seed_document_ids", []))
+        seed_ids = requested & source_ids
         for k in sorted(seed_ids):
             add(catalog[k]["blocks"], 1.0, catalog[k]["center"])
+        # Published restricted IDs still require explicit authorization. Only
+        # vertices without a document can enter through the latent seed path.
+        latent_seeds = set()
+        for space, index in snapshot.graphs.items():
+            if options.space_weights and space not in options.space_weights:
+                continue
+            for k in sorted(requested - seed_ids):
+                if k not in catalog and index.vertex(k) is not None:
+                    interests[space].append((("vertex", k), 1.0))
+                    latent_seeds.add(k)
         temporary = validated(db, app, body.get("seed_vectors", []))
+        query_counts = {space: len(b.rows) for space, b in temporary.items()}
+        for block in temporary.values():
+            if block.kind == "graph":
+                # Explicit request anchors follow the same authorization rules
+                # as named seeds. Filtering display tags never limits sources.
+                rows = [
+                    {
+                        k: w
+                        for k, w in row.items()
+                        if k in source_ids or k not in catalog
+                    }
+                    for row in block.rows
+                ]
+                block.rows = [row for row in rows if row]
         add(temporary, 1.0)
         scope_key = (app, surface, policy["revision"])
         options, strategy = routing.resolve(
@@ -1570,7 +1893,7 @@ class Engine:
                 s: v for s, v in all_refs.items() if s in options.space_weights
             }
         inventory = self._inventory_plan(
-            db, app, snapshot, docs, options, allowed is public, hidden
+            db, app, snapshot, docs, options, allowed is public, hidden, tags
         )
         queries = [
             {space: vectors.center(vectors.Block(block.kind, [row]))}
@@ -1604,7 +1927,7 @@ class Engine:
             docs,
             sources=source_ids,
             weights=effective_weights,
-            seeds=seed_ids,
+            seeds=seed_ids | latent_seeds,
             options=options,
             control=control,
             queries=queries,
@@ -1655,7 +1978,7 @@ class Engine:
             prepare=prepare,
             interests=interests,
             all_refs=all_refs,
-            query_counts={space: len(block.rows) for space, block in temporary.items()},
+            query_counts=query_counts,
             info=info,
             popular_since=popular_since,
             watermarks=marks,

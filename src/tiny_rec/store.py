@@ -54,6 +54,23 @@ def initialize(path):
         CREATE TABLE IF NOT EXISTS catalog_changes (
           app TEXT NOT NULL, generation INTEGER NOT NULL, id TEXT NOT NULL,
           PRIMARY KEY(app,generation));
+        CREATE TABLE IF NOT EXISTS graph_edges (
+          app TEXT NOT NULL, space TEXT NOT NULL, source_id TEXT NOT NULL,
+          relation TEXT NOT NULL, target_id TEXT NOT NULL,
+          revision INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+          weight REAL NOT NULL, reverse_weight REAL NOT NULL,
+          alive INTEGER NOT NULL, origin TEXT NOT NULL DEFAULT 'edge', deleted_at REAL,
+          PRIMARY KEY(app,space,source_id,relation,target_id));
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_app_space
+          ON graph_edges(app,space) WHERE alive=1;
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_src
+          ON graph_edges(app,source_id,target_id,space);
+        CREATE INDEX IF NOT EXISTS idx_graph_edges_dst
+          ON graph_edges(app,target_id,space);
+        CREATE TABLE IF NOT EXISTS graph_changes (
+          app TEXT NOT NULL, generation INTEGER NOT NULL, space TEXT NOT NULL,
+          source_id TEXT NOT NULL, relation TEXT NOT NULL, target_id TEXT NOT NULL,
+          PRIMARY KEY(app,generation,space,source_id,relation,target_id));
         CREATE TABLE IF NOT EXISTS policies (
           app TEXT, surface TEXT, revision INTEGER, body TEXT NOT NULL,
           PRIMARY KEY(app,surface,revision));
@@ -137,6 +154,20 @@ def initialize(path):
             for row in db.execute("PRAGMA table_info(documents)")
         ):
             db.execute("ALTER TABLE documents ADD COLUMN vector_layout TEXT")
+        if not any(
+            row[1] == "deleted_at"
+            for row in db.execute("PRAGMA table_info(graph_edges)")
+        ):
+            # Older catalogs recorded no deletion time. Mark those tombstones
+            # as eligible for the next cleanup without changing live rows.
+            db.execute("ALTER TABLE graph_edges ADD COLUMN deleted_at REAL")
+            db.execute(
+                "UPDATE graph_edges SET deleted_at=0.0 WHERE alive=0 AND deleted_at IS NULL"
+            )
+        db.execute(
+            """CREATE INDEX IF NOT EXISTS idx_graph_edges_tombstones
+               ON graph_edges(app,deleted_at) WHERE alive=0"""
+        )
         init_learning(db)
         db.commit()
     finally:

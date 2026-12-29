@@ -9,7 +9,8 @@ from math import isqrt
 
 import numpy as np
 
-from . import vectors
+from . import graph_walk, vectors
+from .graph import CompositeGraphIndex, GraphIndex
 
 TILE = 8192
 DEFAULT_IVF_MIN_DOCS = 150_000
@@ -95,6 +96,21 @@ def _run_parallel(
             _FREE_HELPERS += claimed
 
 
+@dataclass(slots=True)
+class _Bridges:
+    """Resolve only shortlisted explanations, keeping the propagation numeric."""
+
+    graph: GraphIndex | CompositeGraphIndex
+    positions: np.ndarray
+    codes: np.ndarray
+
+    def __getitem__(self, pos):
+        i = np.searchsorted(self.positions, pos)
+        if i < len(self.codes) and self.positions[i] == pos:
+            return self.graph.identifier(int(self.codes[i]))
+        return None
+
+
 @dataclass
 class Signal:
     kind: str
@@ -106,6 +122,22 @@ class Signal:
     skipped: np.ndarray | None = None
     probe_units: tuple[np.ndarray, np.ndarray] | None = None
     _zero_neg: bool = False
+    via: _Bridges | None = None
+    # Sparse graph values omit measured zeros. An integer denotes the full
+    # eligible sequence, without allocating a catalog-sized row vector.
+    members: int | np.ndarray | None = None
+
+    @property
+    def member_count(self) -> int:
+        if self.members is None:
+            return len(self.indices)
+        return self.members if isinstance(self.members, int) else len(self.members)
+
+    @property
+    def member_rows(self):
+        if self.members is None:
+            return self.indices
+        return slice(None) if isinstance(self.members, int) else self.members
 
     @property
     def score(self):
@@ -828,6 +860,8 @@ def _space_rows(docs, space):
         index = segment.indexes.get(space)
         if index is None:
             return (), None
+        if index.kind == "graph":
+            return index.matching(docs._rows), index.kind
         if isinstance(index, CompositeSpaceIndex):
             # Catalog sequences already exclude tombstones and replaced rows.
             if (
@@ -848,7 +882,11 @@ def _space_rows(docs, space):
         return (), None
     blocks = docs[indices[0]]["blocks"]
     segment = getattr(blocks, "_segment", None)
-    kind = segment.indexes[space].kind if segment is not None else blocks[space].kind
+    kind = (
+        segment.indexes[space].kind
+        if segment is not None and space in segment.indexes
+        else blocks[space].kind
+    )
     return np.asarray(indices, dtype=np.int32), kind
 
 
@@ -1405,7 +1443,7 @@ def _missing_ascending_rows(rows: np.ndarray, width: int) -> np.ndarray | None:
     return np.asarray(missing, dtype=np.int32)
 
 
-def _ivf_signal(docs, indices, space, refs, budget):
+def _ivf_signal(docs, indices, space, refs, budget, *, extra_slots=None):
     """Score selected base slabs and every eligible delta row, in physical order."""
     segment = getattr(docs, "_segment", None)
     if segment is None:
@@ -1503,6 +1541,25 @@ def _ivf_signal(docs, indices, space, refs, budget):
     else:
         sketch = ((base, slice(None), np.sort(sketch_pos)),)
 
+    doc_len = len(docs)
+    obuf = getattr(_TLS, "offsets_buf", None)
+    if obuf is None or len(obuf) < doc_len:
+        obuf = _TLS.offsets_buf = np.empty(doc_len, dtype=np.int32)
+    offsets = obuf[:doc_len]
+    if extra_slots is not None and len(extra_slots):
+        # Score graph hits outside the probed lists in the same calibrated
+        # pass. All dense delta rows are already included below.
+        extra_rows = docs._rows[extra_slots]
+        in_base = extra_rows >= 0
+        extra_slots = extra_slots[in_base]
+        extra_pos = base.doc_to_pos[extra_rows[in_base]]
+        offsets[extra_slots] = -1
+        offsets[slots] = 0
+        add = (extra_pos >= 0) & (offsets[extra_slots] < 0)
+        if add.any():
+            positions = np.concatenate((positions, extra_pos[add]))
+            slots = np.concatenate((slots, extra_slots[add]))
+
     if len(delta_slots):
         delta = index.delta
         local = ~rows[delta_slots]
@@ -1519,11 +1576,6 @@ def _ivf_signal(docs, indices, space, refs, budget):
     signal = _score_groups(docs, slots, space, refs, groups, sketch)
     # fuse and evidence require sorted request indices. Keep the much
     # larger vector reads contiguous and reorder only the scalar outputs.
-    doc_len = len(docs)
-    obuf = getattr(_TLS, "offsets_buf", None)
-    if obuf is None or len(obuf) < doc_len:
-        obuf = _TLS.offsets_buf = np.empty(doc_len, dtype=np.int32)
-    offsets = obuf[:doc_len]
     offsets.fill(-1)
     offsets[slots] = np.arange(len(slots), dtype=np.int32)
     present = offsets >= 0
@@ -1558,7 +1610,93 @@ def _ivf_signal(docs, indices, space, refs, budget):
     )
 
 
+def _graph_matches_all(docs, index):
+    if not hasattr(docs, "_rows"):
+        return False
+    if isinstance(index, CompositeGraphIndex):
+        return (
+            not index.changed_members
+            and index.base.doc_to_pos is None
+            and (not index.delta_ids or bool(index.members.all()))
+        )
+    return index.doc_to_pos is None
+
+
+def graph_signal(docs, space, refs, index):
+    """Score an eligible graph, eliding the full row range for broad queries."""
+    if len(docs) > 1024 and _graph_matches_all(docs, index):
+        return score_graph(docs, None, refs, index, sparse=True)
+    indices, _ = _space_rows(docs, space)
+    if not len(indices):
+        return None
+    return score_graph(docs, indices, refs, index, sparse=len(indices) > 1024)
+
+
+def score_graph(docs, indices, refs, index, *, sparse=False):
+    """Calibrate only the reached mass, preserving membership for measured zeros."""
+    shadow = not hasattr(docs, "_rows")
+    if indices is None and (shadow or not sparse):
+        indices = np.arange(len(docs), dtype=np.int32)
+    full = indices is None or len(indices) == len(docs)
+    if shadow or not sparse or not full:
+        indices = np.asarray(indices, dtype=np.int32)
+
+    def channel(positive):
+        codes, mass, bridges = graph_walk.walk(index, refs, positive=positive)
+        if not len(codes):
+            return codes, mass, None, mass
+        if shadow:
+            # A sampled list of cards must not determine the saturation scale.
+            vertices = np.fromiter(
+                (index.vertex(docs[i]["id"]) for i in indices), np.int32
+            )
+            keep = np.isin(vertices, codes)
+            positions = indices[keep]
+            source = np.searchsorted(codes, vertices[keep])
+        else:
+            positions = docs._find_rows(index.documents(codes))
+            if not full:
+                hits = np.searchsorted(indices, positions)
+                valid = np.flatnonzero(hits < len(indices))
+                positions = positions[valid]
+                positions = positions[indices[hits[valid]] == positions]
+            source = np.searchsorted(codes, docs._rows[positions])
+        values = mass[source]
+        via = None if bridges is None else bridges[source]
+        return positions, values, via, mass if shadow else values
+
+    pos_hits, pos_values, bridges, pos_mass = channel(True)
+    neg_hits, neg_values, _, neg_mass = channel(False)
+    members = None
+    if sparse:
+        members = len(docs) if full else indices
+        indices = np.union1d(pos_hits, neg_hits).astype(np.int32, copy=False)
+    raw = np.zeros(len(indices))
+    neg = np.zeros(len(indices))
+    hits = np.searchsorted(indices, pos_hits)
+    raw[hits] = pos_values
+    neg[np.searchsorted(indices, neg_hits)] = neg_values
+    via = None
+    if bridges is not None:
+        valid = np.flatnonzero(bridges != graph_walk.NO_VIA)
+        order = valid[np.argsort(hits[valid])]
+        via = _Bridges(index, hits[order], bridges[order])
+    anchor = pos_mass if len(pos_mass) else neg_mass
+    scale = max(1e-6, float(np.quantile(anchor, 0.75))) if len(anchor) else 1e-6
+    pos = raw / (scale + raw)
+    neg /= scale + neg
+    strongest = np.maximum(pos, neg)
+    penalty = np.where(neg >= pos, neg, neg * np.maximum(0.0, neg - 0.5 * pos))
+    pos[neg > pos] *= 1.0 - neg[neg > pos]
+    return Signal(
+        "graph", indices, raw, strongest, pos, -penalty, via=via, members=members
+    )
+
+
 def score(docs, indices, space, refs, indexes):
+    available = indexes or getattr(getattr(docs, "_segment", None), "indexes", {})
+    if space in available and available[space].kind == "graph":
+        return score_graph(docs, indices, refs, available[space])
     groups = _index_rows(docs, indices, space, indexes)
     return _score_groups(docs, indices, space, refs, groups)
 
@@ -1832,18 +1970,34 @@ def fuse(n, signals, weights, *, need_matched=True, out=None):
             matched = None
             if need_matched:
                 matched = np.zeros(n, dtype=bool)
-                matched[signal.indices] = True
+                matched[signal.member_rows] = True
             return scores, matched
     if out is not None and len(out) >= n:
         sums = out[:n]
         sums.fill(0.0)
     else:
         sums = np.zeros(n)
+    if len(signals) == 2 and not need_matched:
+        (a, left), (b, right) = signals.items()
+        if left.skipped is not None:
+            a, left, b, right = b, right, a, left
+        if isinstance(left.members, int) and right.skipped is not None:
+            # Full graph coverage plus one IVF probe needs only two possible
+            # denominators. Avoid allocating and scanning a second N-vector.
+            graph_weight = weights[a] if weights else 1.0
+            dense_weight = weights[b] if weights else 1.0
+            sums[left.indices] = np.clip(left.score, -1.0, 1.0) * graph_weight
+            rows = right.indices
+            joint = sums[rows] + np.clip(right.score, -1.0, 1.0) * dense_weight
+            if graph_weight != 1:
+                sums[left.indices] /= graph_weight
+            sums[rows] = joint / (graph_weight + dense_weight)
+            return sums, None
     mass = np.zeros(n)
     for space, signal in signals.items():
         w = weights[space] if weights else 1.0
         sums[signal.indices] += np.clip(signal.score, -1.0, 1.0) * w
-        mass[signal.indices] += w
+        mass[signal.member_rows] += w
     return np.divide(sums, mass, out=sums, where=mass > 0), (
         mass > 0 if need_matched else None
     )
@@ -1858,6 +2012,20 @@ def _apply_adjust(scores, adjust):
     return scores
 
 
+def _channel_top(order, channel, n, limit):
+    """Rank measured zeros above negatives but below positive graph hits."""
+    if isinstance(channel.members, int):
+        local = np.zeros(n)
+    else:
+        local = np.full(n, -np.inf)
+        if channel.members is not None:
+            local[channel.members] = 0.0
+    local[channel.indices] = channel.score
+    best = _top_k_stable(order, local[order], min(limit, channel.member_count))
+    # An IVF-filtered order can contain fewer members than the original pool.
+    return best[local[best] != -np.inf]
+
+
 def rank_scores(
     docs, refs, indexes, options, budget, order, adjust, shortlist, *, reuse=None
 ):
@@ -1867,8 +2035,17 @@ def rank_scores(
     late = {}
     n = len(docs)
     weights = options.space_weights
+    available = indexes or getattr(getattr(docs, "_segment", None), "indexes", {})
     for space, queries in sorted(refs.items()):
         if not queries or weights and space not in weights:
+            continue
+        index = available.get(space)
+        if index is not None and index.kind == "graph":
+            signal = reuse.get(space) if reuse else None
+            if signal is None:
+                signal = graph_signal(docs, space, queries, index)
+            if signal is not None:
+                signals[space] = signal
             continue
         indices, kind = _space_rows(docs, space)
         if not len(indices):
@@ -1878,24 +2055,50 @@ def rank_scores(
         else:
             cheap[space] = indices, kind
 
-    # With multiple cheap channels every row from another channel is a
-    # potential contender. Omitting its dense weight (especially a dislike)
-    # would silently renormalize the other channels. Preserve per-row fusion.
-    probe = options.retrieval_mode == "cascade" and len(cheap) == 1
-    for space, (indices, kind) in cheap.items():
+    # Graph values are zero off the reached set. Backfill that set (including
+    # adaptive-only graph proposals) before fusing, so likes and dislikes
+    # retain their dense weight even outside the probed lists.
+    probe = (
+        options.retrieval_mode == "cascade"
+        and len(cheap) == 1
+        and next(iter(cheap.values()))[1] == "dense"
+    )
+    extra_slots = None
+    if probe:
+        hits = [
+            s.indices
+            for s in {**(reuse or {}), **signals}.values()
+            if s.kind == "graph" and len(s.indices)
+        ]
+        if len(hits) == 1:
+            extra_slots = hits[0]
+        elif hits:
+            extra_slots = np.unique(np.concatenate(hits))
+    skipped = None
+    for space, (indices, _) in cheap.items():
         prior = reuse.get(space) if reuse else None
-        if prior is not None and (prior.skipped is None or probe and not late):
-            signals[space] = prior
-            continue
-        sampled = None
-        if probe and kind == "dense" and not reuse:
-            sampled = _ivf_signal(docs, indices, space, refs[space], budget)
-        signals[space] = sampled or score(docs, indices, space, refs[space], indexes)
+        if (
+            prior is not None
+            and prior.skipped is not None
+            and (
+                not probe
+                or late
+                or (extra_slots is not None and prior.skipped[extra_slots].any())
+            )
+        ):
+            prior = None
+        if prior is None and probe:
+            prior = _ivf_signal(
+                docs, indices, space, refs[space], budget, extra_slots=extra_slots
+            )
+        signals[space] = prior or score(docs, indices, space, refs[space], indexes)
+        skipped = signals[space].skipped
 
+    # Keep the established order of accumulation and attribution tie breaks.
+    signals = dict(sorted(signals.items()))
     if isinstance(order, Future):
         order = order.result()
     cascade = late and signals and options.retrieval_mode == "cascade" and n > budget
-    skipped = next(iter(signals.values())).skipped if len(signals) == 1 else None
     if skipped is not None:
         # Never let a neutral default from an unprobed list win over a
         # measured negative score. Keep rows genuinely missing this space.
@@ -1914,11 +2117,7 @@ def rank_scores(
         keep[_top_k_stable(order, prelim[order], budget)] = True
         keep[shortlist(order, prelim)] = True
         for channel in signals.values():
-            local = np.full(n, -np.inf)
-            local[channel.indices] = channel.score
-            keep[
-                _top_k_stable(order, local[order], min(budget, len(channel.indices)))
-            ] = True
+            keep[_channel_top(order, channel, n, budget)] = True
         for indices in late.values():
             # An item with no cheaper comparable signal needs direct MaxSim.
             direct = ~matched[indices]
@@ -1950,6 +2149,22 @@ def evidence(indices, signals):
                     "similarity": float(s.similarity[p]),
                     "positive": float(s.positive[p]),
                     "negative": float(s.negative[p]),
+                }
+                if s.via is not None and s.positive[p] > 0:
+                    via = s.via[p]
+                    if via is not None:
+                        result[i][space]["via_document_id"] = via
+            elif s.members is not None:
+                if not isinstance(s.members, int):
+                    m = np.searchsorted(s.members, i)
+                    if m == len(s.members) or s.members[m] != i:
+                        continue
+                result[i][space] = {
+                    "kind": s.kind,
+                    "raw": 0.0,
+                    "similarity": 0.0,
+                    "positive": 0.0,
+                    "negative": 0.0,
                 }
     return result
 
@@ -2003,13 +2218,15 @@ def expand(
             reuse=signals,
         )
         signals.update(channels)
+    # A graph channel can propose a measured zero as a fallback. Keep those
+    # proposals inside the same dense comparison set used by the primary pass.
+    for channel in signals.values():
+        if channel.skipped is not None:
+            order = order[~channel.skipped[order]]
     keep = np.zeros(len(docs), dtype=bool)
     keep[dense_ids] = True
     for name, channel in signals.items():
         if name not in refs:
             continue
-        local = np.full(len(docs), -np.inf)
-        local[channel.indices] = channel.score
-        best = _top_k_stable(order, local[order], min(depth, len(channel.indices)))
-        keep[best] = True
+        keep[_channel_top(order, channel, len(docs), depth)] = True
     return order[keep[order]]

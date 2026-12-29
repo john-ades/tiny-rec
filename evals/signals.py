@@ -20,7 +20,7 @@ def _predict(train, test, spaces, **options):
         ]
 
 
-def compare(train, test, *, personal=False):
+def compare(train, test, *, personal=False, detailed_ablations=False):
     """Use the same held-out examples for all methods, including ablations."""
     spaces = signals.support(train)
     labels = [row.label for row in test]
@@ -63,6 +63,8 @@ def compare(train, test, *, personal=False):
             "log_loss": float(loss(reduced).mean()),
             **_paired(loss(reduced) - reference, actors),
         }
+        if detailed_ablations:
+            without[space].update(prediction(labels, reduced))
     return {
         "models": models,
         "without_space": without,

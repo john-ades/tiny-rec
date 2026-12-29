@@ -77,6 +77,11 @@ def pair_scores(docs, options):
         rows = np.stack([c[space] for c in centers])
         return lambda i: rows @ rows[i]
 
+    # Reuse the decoded shortlist across slots. A graph paired with a dense
+    # space would otherwise restore both dense rows on every comparison.
+    weights = options.space_weights
+    centers = [{s: c[s] for s in c if not weights or s in weights} for c in centers]
+
     def scores(i):
         vals = [similarity(c, centers[i], options.space_weights) for c in centers]
         return np.array([v if v is not None else -np.inf for v in vals])
@@ -93,6 +98,8 @@ class _TaggedGroups(Mapping):
         # A public base can share the existing ID and tag columns across
         # surfaces and generations without keeping embedding matrices alive.
         self.docs = docs
+        if hasattr(segment, "base") and docs._rows is segment.base.public_rows:
+            segment = segment.base
         if docs.is_public_full and not hasattr(segment, "base"):
             self.docs = None
             self.ids = segment.ids
@@ -331,10 +338,14 @@ class _Leaders:
 def _hybrid_scores(leaders, count, center, weights, prior):
     sums = np.zeros(count)
     mass = np.zeros(count)
-    for name, v in center.items():
+    for name in center:
         if name in leaders:
             leaders[name].accumulate(
-                v, weights[name] if weights else 1.0, sums, mass, prior.get(name)
+                center[name],
+                weights[name] if weights else 1.0,
+                sums,
+                mass,
+                prior.get(name),
             )
     return np.divide(sums, mass, where=mass > 0, out=np.full(count, -np.inf))
 
@@ -389,8 +400,9 @@ def _hybrid_clusters(docs, missing, labels, counts, options):
                 if value >= threshold:
                     labels[doc_id] = keys[best]
                     continue
-            for name, v in center.items():
+            for name in center:
                 if name in counts:
+                    v = center[name]
                     if name not in leaders:
                         leaders[name] = _Leaders(counts[name], v)
                         if not isinstance(v, dict):
@@ -421,7 +433,8 @@ def clusters(docs, options):
         name, index = next(iter(spaces.items()))
         space = (
             name
-            if index.kind != "sparse" and (not weights or name in weights)
+            if index.kind in ("dense", "multivector")
+            and (not weights or name in weights)
             else None
         )
     else:

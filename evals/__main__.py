@@ -64,6 +64,7 @@ def main(argv=None):
         "train-cost",
         "cases",
         "hybrid",
+        "graph",
         "adaptive",
         "signals",
         "ratings",
@@ -115,6 +116,12 @@ def main(argv=None):
             sub.add_argument("--terms", type=int, default=0)
             sub.add_argument("--rows", type=int, default=0)
             sub.add_argument(
+                "--edges-per-doc",
+                type=int,
+                default=0,
+                help="directed outgoing graph edges per document (default 0)",
+            )
+            sub.add_argument(
                 "--retrieval-mode", choices=["cascade", "exact"], default="cascade"
             )
         elif cmd == "cases":
@@ -144,6 +151,7 @@ def main(argv=None):
                 dimensions=args.dimensions,
                 terms=args.terms,
                 rows=args.rows,
+                edges_per_doc=args.edges_per_doc,
                 retrieval_mode=args.retrieval_mode,
                 ivf_min_docs=args.ivf_min_docs,
                 fast_load=args.fast_load,
@@ -156,6 +164,10 @@ def main(argv=None):
             from .hybrid import run as hybrid_run
 
             report = hybrid_run()
+        elif args.command == "graph":
+            from .graph import run as graph_run
+
+            report = graph_run()
         elif args.command == "ratings":
             from .ratings import run as ratings_run
 

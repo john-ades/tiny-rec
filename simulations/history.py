@@ -146,6 +146,7 @@ def web(archive: ZipFile):
             if visits[doc] < 50
             else "Mid-sized"
         )
+        related_ids = [k for k, _ in related[doc].most_common(5)]
         items[doc] = item(
             name,
             [category, reach],
@@ -154,12 +155,10 @@ def web(archive: ZipFile):
             {category: 3, reach: 2},
             subtitle=path,
             group=doc,
-            **{
-                "Often visited together": [
-                    pages[k][0] for k, _ in related[doc].most_common(5)
-                ]
-            },
+            **{"Often visited together": [pages[k][0] for k in related_ids]},
         )
+        # Preserve the exact section IDs even when two page names coincide.
+        items[doc]["related_ids"] = related_ids
     return observed(
         items,
         users,

@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager, closing, suppress
 
 from tiny_rec import bandit, store
 
-from .recommender import REVISION, SURFACE, WINDOW
+from .recommender import SURFACE, WINDOW, active_revision
 
 INTERVAL = 15
 
@@ -28,7 +28,7 @@ class Monitor:
             continuous = 0 <= now - self.last <= 3 * INTERVAL
             starts = {}
             for app in self.apps:
-                scope = app, SURFACE, REVISION
+                scope = app, SURFACE, active_revision(db, app)
                 start = self.starts.get(app, self.last) if continuous else now
                 # This host owns all saved rating changes. Ignore displays
                 # from earlier server lifetimes and windows already closed.
@@ -92,7 +92,7 @@ def lifespan(path, datasets):
 
 def progress(db, app, uid):
     """Return only this account's display counts and the app's model state."""
-    scope = app, SURFACE, REVISION
+    scope = app, SURFACE, active_revision(db, app)
     now = time.time()
     labels = {}
     bandit._rewards(db, scope, now, attribution=labels, actor_filter="user:" + uid)

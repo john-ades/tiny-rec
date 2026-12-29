@@ -3,6 +3,7 @@
 import json
 from contextlib import closing
 from datetime import UTC, datetime
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -560,8 +561,6 @@ def test_one_save_has_one_meaning_even_if_the_undo_has_a_different_name(service)
 
 
 def test_gates_require_the_right_person():
-    from pathlib import Path
-
     from evals.cases import run
 
     root = Path(__file__).parents[1] / "evals"
@@ -581,6 +580,67 @@ def test_gates_require_the_right_person():
     for method in ("full", "nonpersonalized", "shuffled"):
         stats = report["methods"][method]
         assert check({"methods": {"full": stats}}, rules)["pass"] == (method == "full")
+
+
+def test_offline_graph_gates_and_chart(tmp_path):
+    pytest.importorskip("matplotlib")
+    root = Path(__file__).parents[1] / "evals"
+    out, plot = tmp_path / "graph.json", tmp_path / "graph.png"
+    args = [
+        "graph",
+        "--gates",
+        str(root / "graph-gates.json"),
+        "--output",
+        str(out),
+        "--plot",
+        str(plot),
+    ]
+    assert main(args) == 0
+    report = json.loads(out.read_text())
+    assert report["gates"]["pass"]
+    assert report["cases"] == 40 and report["draws_per_case"] == 20
+    assert report["k"] == 5 and len(report["tasks"]) == 5
+    methods = report["methods"]
+    assert methods["vw_signals"]["log_loss"] < methods["shuffled"]["log_loss"]
+    assert methods["hybrid_graph"]["feed_ndcg"] > methods["random"]["feed_ndcg"]
+    assert plot.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_graph_ratings_require_strictly_earlier_normalized_tags():
+    from evals.ratings import _examples, _with_graph
+
+    # Two viewers with identical histories rate the target at and after
+    # the timestamp when its shared tag becomes known.
+    ratings = [
+        (1, "a", "x", 5),
+        (1, "b", "x", 5),
+        (1, "c", "x", 1),
+        (3, "a", "y", 1),
+        (4, "b", "y", 5),
+        (4, "c", "y", 5),
+    ]
+    genres = {"x": {"art"}, "y": {"music"}}
+    tags = [
+        {"movieId": "y", "tag": "  New   wave", "timestamp": "3"},
+        {"movieId": "x", "tag": "new WAVE", "timestamp": "2"},
+        {"movieId": "x", "tag": "q", "timestamp": "1"},
+        {"movieId": "y", "tag": "q", "timestamp": "1"},
+        {"movieId": "y", "tag": "unused", "timestamp": "5"},
+    ]
+    _, later, _ = _examples(ratings, genres, {}, 2, 5, timed=True)
+    baseline = [row[-1] for row in later]
+    augmented = list(_with_graph(later, genres, {}, tags))
+    assert [row.label for row in augmented] == [row.label for row in baseline]
+    for row, original in zip(augmented, baseline, strict=True):
+        assert row.candidate["prior"] == original.candidate["prior"]
+        assert "graph" not in original.candidate["signals"]
+    same, liked, disliked = [row.candidate["signals"]["graph"] for row in augmented]
+    assert same["positive"] == same["negative"] == 0
+    assert liked["positive"] > 0 and liked["via_document_id"] == "tag:new wave"
+    assert disliked["negative"] < 0 and "via_document_id" not in disliked
+    assert augmented == list(_with_graph(later, genres, {}, tags[:-1]))
+    duplicate = {"movieId": "x", "tag": "New Wave", "timestamp": "3"}
+    assert augmented == list(_with_graph(later, genres, {}, [*tags, duplicate]))
 
 
 def test_retrieval_leaves_room_for_discovery(service):

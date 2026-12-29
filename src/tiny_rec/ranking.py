@@ -534,7 +534,15 @@ def _shortlist(documents, order, scores, selection, limit, budget, *, screen=Non
         if reserve and columnar and not small
         else None
     )
-    if small or (reserve and queries is None):
+    if not small and reserve and queries is None and len(selection.interests) == 1:
+        # A single hybrid interest only reserves discovery slots. Usually a
+        # stable prefix supplies them, without sorting every probed candidate.
+        window = _priority_top(order, scores, preferred, max(4 * budget, 16 * limit))
+        reserved = _scalar_reservations(documents, selection, window, limit)
+        if len(reserved) < reserve and len(window) < len(order):
+            window = _priority_top(order, scores, preferred, len(order))
+            reserved = _scalar_reservations(documents, selection, window, limit)
+    elif small or (reserve and queries is None):
         window = _priority_top(order, scores, preferred, len(order))
         reserved = (
             _scalar_reservations(documents, selection, window, limit) if reserve else []
@@ -625,7 +633,9 @@ def _pool(
                         if dirty is not None:
                             dirty.append(pos)
         elif matches:
-            adjust += [_context_score(d["metadata"], context, matches) for d in documents]
+            adjust += [
+                _context_score(d["metadata"], context, matches) for d in documents
+            ]
         budget = min(doc_len, max(MAX_CANDIDATES, limit))
         if not control and options.prefer_unseen and selection.seen:
             if hasattr(documents, "positions"):
@@ -661,10 +671,24 @@ def _pool(
             # An adaptive model can independently introduce candidates from
             # extra spaces. Compute dense priors for that whole comparison set.
             retrieval_options = options
-            if adaptive_refs and adaptive_refs.keys() - interests.keys():
-                from dataclasses import replace
+            pre_graph = {}
+            extra = adaptive_refs.keys() - interests.keys() if adaptive_refs else set()
+            if adaptive_refs and extra and options.retrieval_mode == "cascade":
+                if indexes and all(
+                    s in indexes and indexes[s].kind == "graph" for s in extra
+                ):
+                    # Keep the baseline prior independent of the adaptive graph.
+                    # Only its reached rows are needed for the dense probe.
+                    for space in sorted(extra):
+                        signal = retrieval.graph_signal(
+                            documents, space, adaptive_refs[space], indexes[space]
+                        )
+                        if signal is not None:
+                            pre_graph[space] = signal
+                else:
+                    from dataclasses import replace
 
-                retrieval_options = replace(options, retrieval_mode="exact")
+                    retrieval_options = replace(options, retrieval_mode="exact")
 
             def retrieve(order):
                 return retrieval.rank_scores(
@@ -676,6 +700,7 @@ def _pool(
                     order,
                     adjust,
                     shortlist,
+                    **({"reuse": pre_graph} if pre_graph else {}),
                 )
 
             if (
@@ -705,6 +730,7 @@ def _pool(
             stats["rerank_pool"] = len(candidates)
             if scorer is not None:
                 original = set(indices)
+                signals.update(pre_graph)
                 merged = retrieval.expand(
                     documents,
                     adaptive_refs,
@@ -732,13 +758,13 @@ def _pool(
                     indices = shortlist(ordered, utility)
                 stats["merged_pool"] = len(merged)
                 stats["retrieved_by_model"] = len(set(indices) - original)
-            stats["scored"] = {name: len(sig.indices) for name, sig in signals.items()}
+            stats["scored"] = {name: sig.member_count for name, sig in signals.items()}
             stats["reference_count"] = max(
                 (len(v) for v in interests.values()), default=0
             )
         evidence = retrieval.evidence(indices, signals)
         docs = [documents[i] for i in indices]
-        pool = [
+        pool: list[dict] = [
             {
                 "source": control or "prior",
                 "document_id": d["id"],
@@ -754,6 +780,16 @@ def _pool(
             }
             for i, d in zip(indices, docs, strict=True)
         ]
+        if any(s.via is not None for s in signals.values()):
+            weights = options.space_weights or {}
+            for card in pool:
+                best = 0.0
+                for name, signal in card["signals"].items():
+                    if "via_document_id" in signal:
+                        contribution = weights.get(name, 1.0) * signal["positive"]
+                        if contribution > best:
+                            card["via_document_id"] = signal["via_document_id"]
+                            best = contribution
     finally:
         if dirty:
             for pos in dirty:
@@ -1031,6 +1067,8 @@ def rank(
         used[previous] += 1
         remaining.remove(action)
         items.append({k: chosen[k] for k in ("document_id", "document_revision")})
+        if "via_document_id" in chosen:
+            items[-1]["via_document_id"] = chosen["via_document_id"]
         audit["slots"].append(
             {
                 "document_id": chosen["document_id"],
@@ -1060,6 +1098,8 @@ def rank(
         }
         if "objective_probability" in candidate:
             pool[i]["objective_probability"] = candidate["objective_probability"]
+        if "via_document_id" in candidate:
+            pool[i]["via_document_id"] = candidate["via_document_id"]
         for key in ("signals", "exposures", "interests"):
             if candidate[key]:
                 pool[i][key] = candidate[key]

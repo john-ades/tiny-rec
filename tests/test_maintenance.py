@@ -7,11 +7,58 @@ from functools import partial
 
 import pytest
 
-from tiny_rec import maintenance, store
+from tiny_rec import engine, maintenance, store
 
 
 def _audit(key):
     return store.packed({"feed": {"inventory": key}})
+
+
+def test_prune_tombstones_and_generation_logs_respect_scope_and_preview(tmp_path):
+    path = tmp_path / "graph.sqlite"
+    store.initialize(path)
+    core = engine.Engine()
+    cutoff = 1000
+    run = partial(
+        maintenance.prune, path, now=cutoff + 5 * 86400, retention_seconds=5 * 86400
+    )
+    with closing(store.connect(path)) as db:
+        with db:
+            for app in ("a", "b"):
+                for target, when in (("old", 999), ("boundary", 1000), ("live", 500)):
+                    item = {
+                        "source_id": "source",
+                        "target_id": target,
+                        "revision": 1,
+                        "deleted": target != "live",
+                    }
+                    core.edges(db, app, {"space_id": "g", "edges": [item]}, now=when)
+            db.execute("UPDATE catalogs SET generation=?", (engine.MAX_CHANGELOG + 1,))
+        original = core.catalog(db, "a")
+        tables = ("graph_edges", "catalog_changes", "graph_changes")
+
+        def counts(app):
+            return [
+                db.execute(
+                    f"SELECT COUNT(*) FROM {name} WHERE app=?", (app,)
+                ).fetchone()[0]
+                for name in tables
+            ]
+
+        preview = run(app="a", dry_run=True)
+        assert preview["edge_tombstones_deleted"] == 1
+        assert counts("a") == counts("b") == [3, 3, 3]
+        assert run(app="a") == {**preview, "dry_run": False}
+        assert counts("a") == [2, 2, 2]
+        assert counts("b") == [3, 3, 3]
+        assert core.catalog(db, "a") is original
+        assert run()["edge_tombstones_deleted"] == 1
+        assert run()["edge_tombstones_deleted"] == 0
+        assert counts("a") == counts("b") == [2, 2, 2]
+        assert {row[0] for row in db.execute("SELECT target_id FROM graph_edges")} == {
+            "boundary",
+            "live",
+        }
 
 
 def test_prune_pages_preserve_inventory_chain_and_other_apps(tmp_path, monkeypatch):

@@ -18,6 +18,8 @@ from tiny_rec import bandit, engine, learning, retrieval, store, vectors
 
 from .metrics import distribution
 
+GRAPH_SPACE = "benchmark-graph-v1"
+
 
 def _peak():
     return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * (
@@ -154,6 +156,65 @@ def _load_dense(db, documents, dimensions, rng):
     return _batched_load(db, documents, batch_size, load)
 
 
+def _graph_targets(start, stop, documents, edges_per_doc, rng):
+    """Sample incoming hubs and fill remaining distinct neighbors from a ring."""
+    samples = rng.random((stop - start, edges_per_doc // 2))
+    hubs = (documents * samples**6).astype(np.int64)
+    for source, row in enumerate(hubs.tolist(), start):
+        targets = set(row)
+        targets.discard(source)
+        offset = 1
+        while len(targets) < edges_per_doc:
+            targets.add((source + offset) % documents)
+            offset += 1
+        yield sorted(targets)
+
+
+def _load_graph_fast(db, documents, edges_per_doc, rng):
+    """Stream adjacency batches directly into a fresh, unserved benchmark DB."""
+    fingerprint = store.digest([False, 1.0, 0.0])
+    # This disposable DB has no readers until the initial load finishes.
+    # Defer endpoint indexes to avoid millions of random page updates. Reuse
+    # the exact serving schema and include both rebuilds in the load timing.
+    indexes = db.execute(
+        """SELECT sql FROM sqlite_schema WHERE tbl_name='graph_edges'
+           AND name IN ('idx_graph_edges_src', 'idx_graph_edges_dst')"""
+    ).fetchall()
+
+    def load(start, stop):
+        if not start:
+            db.execute(
+                "INSERT INTO embedding_spaces VALUES ('bench',?,'graph',0)",
+                (GRAPH_SPACE,),
+            )
+            db.execute("DROP INDEX idx_graph_edges_src")
+            db.execute("DROP INDEX idx_graph_edges_dst")
+        neighbors = list(_graph_targets(start, stop, documents, edges_per_doc, rng))
+        # One SQLite statement per batch; avoid a Python call for each edge.
+        db.execute(
+            """INSERT INTO graph_edges
+               (app,space,source_id,relation,target_id,revision,fingerprint,
+                weight,reverse_weight,alive)
+               SELECT 'bench',?, 'd'||(?+src.key), 'related', 'd'||dst.value, 1, ?, 1, 0, 1
+               FROM json_each(?) AS src CROSS JOIN json_each(src.value) AS dst""",
+            (GRAPH_SPACE, start, fingerprint, store.packed(neighbors)),
+        )
+        db.execute("UPDATE catalogs SET generation=generation+1 WHERE app='bench'")
+        if stop == documents:
+            for (statement,) in indexes:
+                db.execute(statement)
+
+    return _batched_load(db, documents, 2048, load)
+
+
+def _publish_graph(client, body):
+    response = client.post(
+        "/v1/edges", json={"space_id": GRAPH_SPACE, "edges": body}
+    ).raise_for_status()
+    if response.json()["applied"] != sum(len(row["targets"]) for row in body):
+        raise ValueError("benchmark edge batch was not fully applied")
+
+
 def benchmark(
     documents=100,
     requests=25,
@@ -167,6 +228,7 @@ def benchmark(
     retrieval_mode="cascade",
     ivf_min_docs=retrieval.DEFAULT_IVF_MIN_DOCS,
     fast_load=False,
+    edges_per_doc: int = 0,
 ):
     import psutil
     from fastapi.testclient import TestClient
@@ -180,6 +242,10 @@ def benchmark(
         raise ValueError("all workload dimensions must be positive")
     if granite and (terms or rows or dimensions != 384):
         raise ValueError("Use precomputed vectors for mixed representation benchmarks")
+    if type(edges_per_doc) is not int or not 0 <= edges_per_doc < documents:
+        raise ValueError(
+            "--edges-per-doc must be nonnegative and less than --documents"
+        )
     process = psutil.Process()
     idle = process.memory_info().rss
     with tempfile.TemporaryDirectory() as temp:
@@ -203,7 +269,7 @@ def benchmark(
             TestClient(app, headers={"Authorization": "Bearer bench"}) as client,
             closing(store.connect(path)) as db,
         ):
-            mixed = bool(terms or rows)
+            mixed = bool(terms or rows or edges_per_doc)
             host_groups = mixed or fast_load
             extra: dict = {}
             client.put(
@@ -265,7 +331,7 @@ def benchmark(
                             "vectors": rng.normal(size=(rows, 32)).tolist(),
                         }
                     )
-                if mixed and i == 0:
+                if mixed and not edges_per_doc and i == 0:
                     extra["seed_vectors"] = parts
                 return {
                     "revision": 1,
@@ -280,12 +346,12 @@ def benchmark(
                     json=document(i),
                 ).raise_for_status()
 
-            if fast_load and not mixed:
+            if edges_per_doc or (fast_load and not mixed):
                 # A cold request without a reference would skip dense retrieval.
                 extra["seed_document_ids"] = ["d0"]
             if not fast_load:
                 indexing = timed(publish, documents)
-            elif not (mixed or granite):
+            elif not (terms or rows or granite):
                 indexing = _load_dense(db, documents, dimensions, rng)
             else:
                 loader = engine.Engine(ivf_min_docs=ivf_min_docs)
@@ -295,6 +361,34 @@ def benchmark(
                         loader.document(db, "bench", f"d{i}", 1, document(i))
 
                 indexing = _batched_load(db, documents, 1024, load)
+            graph_metrics = {}
+            if edges_per_doc:
+                if fast_load:
+                    graph_metrics["edge_indexing"] = _load_graph_fast(
+                        db, documents, edges_per_doc, rng
+                    )
+                else:
+
+                    def publish_graph(start, stop):
+                        rows = _graph_targets(
+                            start, stop, documents, edges_per_doc, rng
+                        )
+                        _publish_graph(
+                            client,
+                            [
+                                {
+                                    "source_id": f"d{i}",
+                                    "targets": [f"d{t}" for t in targets],
+                                    "revision": 1,
+                                    "reverse_weight": 0,
+                                }
+                                for i, targets in enumerate(rows, start)
+                            ],
+                        )
+
+                    graph_metrics["edge_indexing"] = _batched_load(
+                        db, documents, 500, publish_graph
+                    )
             published = _bytes(db)
             responses = {}
 
@@ -361,6 +455,25 @@ def benchmark(
 
             returning = timed(repeat, requests, workers)
             repeat_bytes = _bytes(db)
+            if edges_per_doc:
+                # Separate the cost of publishing from the first draw that
+                # observes the new generation. Use unique keys even on tiny DBs.
+                _publish_graph(
+                    client,
+                    [
+                        {
+                            "source_id": "d0",
+                            "targets": [
+                                f"d{1 + (documents // 2 + i) % (documents - 1)}"
+                            ],
+                            "relation": f"refresh-{i}",
+                            "revision": 1,
+                            "reverse_weight": 0,
+                        }
+                        for i in range(10)
+                    ],
+                )
+                graph_metrics["edge_refresh"] = timed(lambda _: request(-2), 1)
             restart = timed(lambda _: store.initialize(path), 1)
             integrity = db.execute("PRAGMA quick_check").fetchone()[0]
             loaded_with_users = process.memory_info().rss
@@ -383,7 +496,9 @@ def benchmark(
                     "host_groups": host_groups,
                     "ivf_min_docs": ivf_min_docs,
                     "fast_load": fast_load,
+                    **({"edges_per_doc": edges_per_doc} if edges_per_doc else {}),
                 },
+                **graph_metrics,
                 "retrieval": cold_retrieval,
                 "encoder": "granite" if granite else "precomputed_vectors",
                 "host": platform.platform(),

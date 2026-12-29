@@ -110,14 +110,14 @@ def main(argv=None):
         sub.add_argument("--revision", type=int, required=True)
     gc = cmds.add_parser(
         "prune",
-        help="purge expired decisions and stale inventories, or compact retained audits",
+        help="purge expired decisions, inventories and edge tombstones, or compact retained audits",
     )
     db_arg(gc)
     gc.add_argument(
         "--retention-days",
         type=float,
         default=30.0,
-        help="retain decisions from the last N days (minimum 1 day; default 30)",
+        help="retain decisions and edge tombstones from the last N days (minimum 1, default 30)",
     )
     gc.add_argument("--app", help="restrict pruning and compaction to one app namespace")
     gc.add_argument("--as-of", type=timestamp, help="reference timestamp (defaults to now)")

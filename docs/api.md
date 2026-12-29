@@ -1,8 +1,8 @@
 # API setup and usage
 
-Tiny Rec serves trusted application backends over a compact, six-endpoint HTTP JSON contract ([`openapi.yaml`](../src/tiny_rec/openapi.yaml)) or an equivalent in-process Python API ([`architecture.md`](architecture.md#5-embedded-in-process-python-api)).
+Tiny Rec serves trusted application backends over an HTTP JSON contract ([`openapi.yaml`](../src/tiny_rec/openapi.yaml)) or an equivalent in-process Python API ([`architecture.md`](architecture.md#5-embedded-in-process-python-api)).
 
-The bearer credential selects the isolated **`app` namespace** for every document, vector space, policy, actor profile, impression token, and event ID. Within that namespace, your backend authenticates end users, determines which documents an actor is currently permitted to see, generates vector representations, and renders the returned document IDs from its own primary database. A **surface** names a distinct recommendation placement such as `home`, `search`, or `related-articles`, governed by a versioned policy mapping your application's action names to formal feedback semantics.
+The bearer credential selects the isolated **`app` namespace** for every document, edge, space, policy, actor profile, impression token, and event ID. Within that namespace, your backend authenticates end users, determines which documents an actor is currently permitted to see, generates vector representations and catalog relationships, and renders the returned document IDs from its own primary database. A **surface** names a distinct recommendation placement such as `home`, `search`, or `related-articles`, governed by a versioned policy mapping your application's action names to formal feedback semantics.
 
 ---
 
@@ -51,7 +51,8 @@ Credentials may be supplied via `--credentials FILE` or as a JSON string in the 
 | HTTP Endpoint | Required Scope | Summary |
 | --- | --- | --- |
 | `PUT /v1/surfaces/{surface}/policy` | `policy` | Publish or update a complete surface policy revision |
-| `PUT /v1/documents/{document_id}` | `catalog` | Publish or replace a catalog document and its vector parts |
+| `PUT /v1/documents/{document_id}` | `catalog` | Publish or replace a catalog document and its parts |
+| `POST /v1/edges` | `catalog` | Write or withdraw graph edges independently of document parts |
 | `DELETE /v1/documents/{document_id}?revision=N` | `catalog` | Commit a monotonic withdrawal tombstone |
 | `POST /v1/recommend` | `recommend` | Select an ordered list of eligible document IDs and mint impression tokens |
 | `POST /v1/events` | `events` (+ `outcomes` for outcome rows) | Ingest `$visible` exposures, observations, reversible states, and confirmed outcomes |
@@ -121,7 +122,7 @@ Action names are arbitrary non-empty strings chosen by your app (`$visible` is r
 
 ### 2. Document Publication (`PUT /v1/documents/{document_id}`)
 
-Publish a complete document at a monotonic `revision` using your host's `document_id`, visibility (`"restricted"` default, or `"public"`), optional free-form JSON `metadata`, and one or more named vector `parts`. A `200 {"revision": N}` response guarantees all vector parts and visibility changes are durable and immediately searchable.
+Publish a complete document at a monotonic `revision` using your host's `document_id`, visibility (`"restricted"` default, or `"public"`), optional free-form JSON `metadata`, and one or more named vector or graph `parts`. A `200 {"revision": N}` response guarantees all parts and visibility changes are durable and immediately searchable.
 
 ```sh
 api -X PUT "$API/documents/$DOC" --data-binary '{
@@ -141,11 +142,43 @@ api -X PUT "$API/documents/$DOC" --data-binary '{
 > [!IMPORTANT]
 > Tiny Rec stores normalized float32/sparse vectors, layout descriptors, visibility, metadata, and SHA-256 request fingerprints — **never raw source text**. Keep your canonical text, raw media, and encoder versions in your host database. When retrying a lost `PUT` at the same `revision`, resend the exact original payload (including part and coordinate order) so the pre-normalization fingerprint matches.
 
+### 3. Catalog Relationships (`POST /v1/edges`)
+
+Use the `catalog` scope to link items independently of document publication. For example, one actor can connect two movies in the same graph space.
+
+```sh
+api -X POST "$API/edges" --data-binary '{
+  "space_id": "relations-v1",
+  "edges": [
+    {"source_id": "actor:lee", "relation": "appears_in",
+     "targets": ["movie:0", "movie:encore"], "revision": 1}
+  ]
+}'
+```
+
+The first write returns `{"space_id":"relations-v1","applied":2,"unchanged":0}`. An identical retry returns `applied: 0` and `unchanged: 2`. Each batch contains 1–10,000 mutations in one space. Counts refer to individual targets after expansion.
+
+- Give each mutation a `source_id`, positive integer `revision` and either a `target_id` or a nonempty array of unique `targets`. The optional `relation` defaults to `related` and has 1–64 characters. Self-loops and repeated source, relation and target combinations in one batch are invalid.
+- `weight` defaults to 1 and must be positive and at most 100. `reverse_weight` defaults to the forward weight and accepts 0–100. Set it to `0` for one-way links such as creator endorsements.
+- Revisions advance independently per source, relation and target in an app space. A stale or conflicting revision rejects the entire batch. To remove a link, send its key with a higher revision and `"deleted":true`, omitting both weights. The tombstone blocks stale retries until [cleanup](operations.md#edge-tombstone-retention). Automatic cleanup retains it for at least 30 days. Manual pruning can shorten the window. After cleanup an old retry can recreate the edge.
+- A previously unpublished ID can bridge paths or act as a seed. Only published, eligible documents can appear as items. Withdrawing a document also disables its incident paths, even if withdrawal precedes the first edge. Republishing at a higher document revision restores live standalone links.
+
+To manage links with a document instead, include a graph part in its `parts` array.
+
+```json
+{"name":"topics","space_id":"relations-v1","type":"graph",
+ "edges":[{"relation":"tag","target_id":"tag:heist"}]}
+```
+
+A graph part allows up to 4,096 edge entries. Each needs a `relation` and one target form. The document supplies the source and revision. Replacing the document removes omitted inline links. Document writes leave standalone links and retained edge tombstones intact. A single graph part with `"edges":[]` is enough to publish an entity without numeric vectors.
+
+Use `POST /v1/events` for viewer preferences such as likes and follows. Store only catalog relationships in the graph. Run [the local example](../examples/graph_recommendations.py) with `uv run --locked python examples/graph_recommendations.py` to try tag discovery, shared cast and directed endorsements.
+
 ---
 
 ## Vector spaces and queries
 
-An application's first successful `PUT /v1/documents/{id}` automatically registers each `space_id` with its representation `type` and vector width. Space registrations persist across document withdrawals and server restarts; there is no separate create-space endpoint. Attempting to publish or query an existing `space_id` with a different representation or vector dimension returns `400 incompatible_space` without modifying existing state.
+An application's first successful `PUT /v1/documents/{id}` automatically registers each `space_id` with its representation `type` and vector width. `POST /v1/edges` also registers a new graph space on first write. Space registrations persist across document withdrawals and server restarts. Attempting to publish or query an existing `space_id` with a different representation or vector dimension returns `400 incompatible_space` without modifying existing state.
 
 Encode model lineage directly in `space_id` (for example, `ibm-granite/granite-embedding-97m-multilingual-r2@d0638e6c/cls-l2-512` or `splade-v3-en-2026`). Two models that both emit 384-dimensional vectors are **not** comparable unless trained into a shared aligned space (such as CLIP image/text towers).
 
@@ -154,19 +187,22 @@ Encode model lineage directly in `space_id` (for example, `ibm-granite/granite-e
 | `dense` *(default)* | `name`, `space_id`, `vector` | Non-empty 1D array of finite numbers with non-zero Euclidean norm. Overflow-safe L2-normalized to `<f4` on ingest; scored via cosine similarity. |
 | `sparse` | `name`, `space_id`, `type: "sparse"`, `indices`, `values` | Parallel non-empty arrays: unique integers in $[0, 2^{63}-1]$ and finite float32-range weights with at least one non-zero value after float32 conversion. Scored via unnormalized sparse inner product $x = \sum_{t} q_t d_t$, mapped for positive matches via $x / (1 + x)$. |
 | `multivector` | `name`, `space_id`, `type: "multivector"`, `vectors` | Non-empty 2D array ($L \times D$) of finite non-zero rows sharing width $D$ ($L$ may vary freely across documents and queries). Each row is L2-normalized; scored via ColBERT late-interaction MaxSim $\frac{1}{|Q|} \sum_{i=1}^{|Q|} \max_{j=1}^{|D|} \langle q_i, d_j \rangle$. |
+| `graph` | `name`, `space_id`, `type: "graph"`, `edges` | Directed or bidirectional edges traversed via degree-debiased Forward-Push (`ACL-RPPR`, $\le 6$ hops, `16,384`-edge cap per sign) with 75th-percentile self-calibration and `via_document_id` bridge provenance. Parallel relations sum additively per ordered pair. |
 
-Multiple parts published under the **same** `space_id` on one document (e.g., `title` and `summary` in `topics-v1`) compete by maximum part similarity per reference vector.
+Multiple numeric parts published under the **same** `space_id` on one document (e.g., `title` and `summary` in `topics-v1`) compete by maximum part similarity per reference vector.
 
 ### Ephemeral Query Vectors (`seed_vectors`) & Seed IDs (`seed_document_ids`)
 
 Any `POST /v1/recommend` call may supply request-scoped positive intent alongside (or instead of) stored actor history:
 
-- **`seed_vectors`**: Array of `SeedVector` objects (identical schema to document `parts`, except `name` is optional) in **already-registered** app spaces. Ideal for search queries, uploaded photo queries ([`examples/query_vectors.py`](../examples/query_vectors.py)), or asymmetric query-tower embeddings.
-- **`seed_document_ids`**: Array of catalog document IDs acting as positive weight-`1.0` examples (e.g., onboarding topic cards or the currently viewed article on a `related-articles` surface). Public documents may act as seeds even when the feed's `eligibility` allowlist restricts display to articles only; restricted documents can only seed a request if included in the request's authorized `allowlist`.
+- **`seed_vectors`**: Array of `SeedVector` objects (as in document `parts`, with optional `name` and at least one edge for each graph seed) in **already-registered** app spaces. Ideal for search queries, uploaded photo queries ([`examples/query_vectors.py`](../examples/query_vectors.py)), or asymmetric query-tower embeddings.
+- **`seed_document_ids`**: Array of catalog document IDs or known unpublished graph IDs acting as positive weight-`1.0` examples (e.g., onboarding topic cards or the currently viewed article on a `related-articles` surface). Public documents may act as seeds even when the feed's `eligibility` allowlist restricts display to articles only; restricted documents can only seed a request if included in the request's authorized `allowlist`.
+
+For a temporary graph query, send `"seed_vectors":[{"type":"graph","space_id":"relations-v1","edges":[{"relation":"tag","target_id":"tag:heist"}]}]`. The first hop distributes the anchor’s mass across known targets in proportion to the supplied weights. As with named seeds, a restricted target requires an explicit allowlist entry. This creates no stored edges.
 
 Neither `seed_vectors` nor `seed_document_ids` mutates the actor's persistent profile or grants access to unauthorized items.
 
-### Combining retrieval methods
+### Combining Retrieval Methods
 
 New surfaces created in Tiny Rec `1.0` (and `0.2`) default to **dense-first routing**:
 
@@ -179,13 +215,17 @@ New surfaces created in Tiny Rec `1.0` (and `0.2`) default to **dense-first rout
 | `space_weights: {"space-a": 2.0, ...}` | Explicitly selects active spaces and strictly positive relative weights. Overrides `dense_first` and disables autonomous VW trials. |
 | `retrieval_mode: "cascade"` *(default)* \| `"exact"` | `cascade` can probe large dense indexes and shortlist before MaxSim. `exact` exhaustively scores every comparable eligible document. |
 
+To rank by graph alone even when dense comparisons exist, set `"feed":{"space_weights":{"relations-v1":1}}`. Include your dense space in the weight map to blend both explicitly. With default dense-first routing, a graph signal measured only in the background has no effect on the current slate.
+
+For one dense space blended with graph spaces, `cascade` adds graph discoveries to the dense IVF probe. Every reached eligible item carrying that dense space gets its actual cosine and the same calibrated like and dislike scoring as the other probed rows. Dense calibration uses a sample of up to 4,096 rows, so the penalty and fused prior can differ from `exact` on skewed embeddings. The graph walk has a [16,384-edge budget per sign](architecture.md#catalog-graphs-and-recommendation-paths) in both modes.
+
 On large single-part dense spaces, `cascade` uses approximate search. The server builds the index at 150,000 documents per space by default. Authorization, hidden items and live updates apply before ranking. Approximation can change the candidate set and the calibrated priors. The recorded probabilities still describe the actual draw from the resulting pool. See [large dense catalogs](operations.md#large-dense-catalogs) for settings and benchmarking.
 
 #### Within-Space & Cross-Space Scoring Mechanics
 
-1. **Anisotropy-Calibrated Multi-Interest Pooling**: Within each comparable space, positive similarities are calibrated (removing the 30th-percentile shared cone baseline capped at `0.78` when $N \ge 8$ dense items are eligible) and aggregated across all positive references using 60% peak affinity plus 40% temperature-gated ($\tau = 0.06$) softmax neighborhood support. Collateral-safe negative repulsion subtracts explicit dislike similarity without wiping out orthogonal positive hobbies. (See [Research Foundation §3](research.md#3-multi-interest-geometry--anisotropy-calibrated-hybrid-retrieval) for exact equations.)
-2. **Missing vs. Zero Signals**: Cross-space fusion computes the weighted mean strictly over spaces **comparable** for each candidate. A measured cosine of `0.0` counts toward the denominator; an absent space (e.g., an article without an `audio-v1` part) does not penalize or dilute the candidate's mean across its present spaces. Candidates matching no space remain eligible with `0.0` embedding prior.
-3. **Two-Stage Hybrid Cascade (`cascade` vs. `exact`)**: When `retrieval_mode` is `"cascade"` and eligible catalog size exceeds `B = max(64, limit)`, cheap `dense` and `sparse` signals run first. The reranking union combines the top `B` fused preliminary candidates, the diversity/discovery-aware shortlist, the top `B` items from each individual cheap space, and any multivector-only items lacking cheap signals. Exact `multivector` MaxSim then scores only that union before final fusion and `B`-item pool truncation.
+1. **Anisotropy-Calibrated Multi-Interest Pooling & Multi-Hop Graph Propagation**: Within each comparable numeric space, positive similarities are calibrated (removing the 30th-percentile shared cone baseline capped at `0.78` when $N \ge 8$ dense items are eligible) and aggregated across all positive references using 60% peak affinity plus 40% temperature-gated ($\tau = 0.06$) softmax neighborhood support. Within each `graph` space, positive and negative preferences propagate separately through up to 6 hops of degree-debiased Forward-Push (`ACL-RPPR`: $\alpha = 0.30$, $\varepsilon = 1.5 \times 10^{-4}$, in-degree discount $\beta = 0.35$, 75th-percentile self-calibration over reached candidates, and multi-hop-first `via_document_id` bridge attribution). Across all space types, collateral-safe negative repulsion subtracts explicit dislike affinity without wiping out orthogonal positive hobbies. (See [Research Foundation §3](research.md#3-multi-interest-geometry--anisotropy-calibrated-hybrid-retrieval) for exact equations.)
+2. **Missing vs. Zero Signals**: Cross-space fusion computes the weighted mean strictly over spaces **comparable** for each candidate. A measured cosine of `0.0`—or an unreached eligible document that participates in a `graph` space—counts toward that candidate's fusion denominator; an absent space (e.g., an article without an `audio-v1` part or with zero presence in `relations-v1`) does not penalize or dilute the candidate's mean across its present spaces. Candidates matching no space remain eligible with `0.0` embedding prior.
+3. **Two-Stage Hybrid Cascade (`cascade` vs. `exact`)**: When `retrieval_mode` is `"cascade"` and eligible catalog size exceeds `B = max(64, limit)`, `dense`, `sparse` and `graph` signals run first. The reranking union combines the top `B` fused preliminary candidates, the diversity/discovery-aware shortlist, the top `B` items from each individual cheap space, and any multivector-only items lacking cheap signals. Exact `multivector` MaxSim then scores only that union before final fusion and `B`-item pool truncation.
 
 ---
 
@@ -194,6 +234,7 @@ On large single-part dense spaces, `cascade` uses approximate search. The server
 Call `POST /v1/recommend` with a unique `request_id`, an `actor` (`{"kind": "user" | "guest", "id": "..."}`), target `surface`, `limit` (`1..1000`), and `eligibility` scope:
 
 - `{"mode": "public"}`: All live (non-withdrawn) documents with `"visibility": "public"` in this app, minus active actor `hide` states.
+- `{"mode":"public","tags":{"kind":"movie","region":["us","uk"]}}` selects public movies whose metadata matches either region. All keys must match. Each key accepts a nonempty string or nonempty array of unique nonempty strings. Matching checks exact, case-sensitive strings in top-level metadata fields or their arrays. Tags narrow display only, so other public documents can still seed the request.
 - `{"mode": "allowlist", "document_ids": [...]}`: Only live documents explicitly listed by your backend (which may mix `public` and `restricted` items authorized for this actor), minus active `hide` states. An empty allowlist returns `"items": []`.
 
 ```sh
@@ -218,8 +259,8 @@ printf '%s\n' "$FEED" | jq .
 | `actor` | `{"kind": "user"\|"guest", "id": string}` | Yes | Qualified identity (`user:<id>` and `guest:<id>` maintain separate profiles). Keep stable across surfaces within an app. |
 | `surface` | `string` | Yes | Target surface name (must have a published policy). |
 | `limit` | `integer` (`1..1000`) | Yes | Maximum number of ranked items to return. |
-| `eligibility` | `object` | Yes | `{"mode": "public"}` or `{"mode": "allowlist", "document_ids": [...]}` (unique IDs). |
-| `seed_document_ids` | `string[]` | No | Request-scoped positive example IDs (unique; must be `public` or in `allowlist`). |
+| `eligibility` | `object` | Yes | `{"mode": "public"}` with optional `tags`, or `{"mode": "allowlist", "document_ids": [...]}` (unique IDs). |
+| `seed_document_ids` | `string[]` | No | Unique public, allowlisted or unpublished graph IDs used as positive examples. |
 | `seed_vectors` | `SeedVector[]` | No | Request-scoped positive query vectors in registered spaces. |
 | `context` | `object` | No | Arbitrary JSON object. String fields named in `context_matches` add boosts and feed VW shared features (`|s`). |
 | `min_profile_revision` | `integer` ($\ge 0$) | No | Read-your-writes consistency watermark; returns `503 profile_watermark_unavailable` if stored profile revision is lower. |
@@ -242,6 +283,8 @@ printf '%s\n' "$FEED" | jq .
   ]
 }
 ```
+
+An item can also contain `"via_document_id":"actor:lee"`. This names the strongest bridge or, for a direct connection, the seed. The field is omitted when there is no attributable positive graph contribution. The ID can be unpublished or outside the display filter. Check authorization separately before showing bridge details.
 
 Retain `policy_revision` and each card's `impression_token` in your rendering layer so actual viewport exposures and card interactions can be linked back to this decision.
 
@@ -335,13 +378,14 @@ All non-2xx HTTP responses return `{"code": "<machine_code>", "message": "<expla
 | `400` | `payload_too_large` | Body exceeds `max_body_bytes` (default `16 MiB`). Split event batches or prune oversized metadata. |
 | `400` | `invalid_request` / `invalid_revision` | OpenAPI schema violation (e.g., `limit > 1000`, missing required fields, bad revision query param). |
 | `400` | `vectors_required` | Legacy `"text"` part sent on a new document revision. Encode vectors in the host first. |
+| `400` | `invalid_edge` | Invalid targets, duplicate triples, self-loops or invalid edge weights. |
 | `400` | `invalid_vector` | Zero-norm vector, duplicate/negative sparse indices, or empty sparse weights. |
 | `400` | `incompatible_space` | Reusing a registered `space_id` with a different `type` or vector dimension, or querying an unregistered space, or using reserved `__tiny_rec_legacy_384__`. |
 | `400` | `unknown_objective` / `invalid_objective` / `boost_budget` / `invalid_experiment` / `invalid_feed` | Policy invariant violation (unmapped objective, `positive_weight_only` on non-state action, $\sum \text{boost} > 1$, experiment without nonzero objective, or `strict: true` with `diverse: false`). |
 | `401` | `unauthenticated` | Missing or unrecognized `Authorization: Bearer <token>` header. |
 | `403` | `forbidden` | Valid token lacks the endpoint's required scope (`catalog`, `policy`, `recommend`, `events`, `profiles`). |
 | `404` | `unknown_surface` | Surface has no published policy in this `app` namespace. Publish a policy first. |
-| `409` | `revision_conflict` | Document or policy `revision` is older than current state, or equals current revision with different content. |
+| `409` | `revision_conflict` | Document, edge or policy `revision` is older than current state, or equals current revision with different content. |
 | `409` | `unknown_policy_revision` | Event batch references a `policy_revision` that does not exist on a known surface. |
 | `409` | `idempotency_conflict` | Reused `request_id` on `/v1/recommend` with altered request parameters. Mint a fresh `request_id`. |
 | `409` | `decision_superseded` | Matching `request_id` retry arrived after 24h expiry, or a previously returned item was withdrawn, hidden, de-authorized, or updated to a newer `document_revision`. Re-issue with a fresh `request_id`. |

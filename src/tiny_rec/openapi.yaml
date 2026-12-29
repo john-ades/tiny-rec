@@ -69,6 +69,40 @@ paths:
           $ref: '#/components/responses/Conflict'
         '503':
           $ref: '#/components/responses/Unavailable'
+  /v1/edges:
+    post:
+      operationId: mutateEdges
+      summary: Write or withdraw catalog graph edges
+      description: |
+        Requires catalog scope. Each source, relation and target in this space
+        has its own revision. Repeating the same revision and weights is
+        idempotent. A stale or conflicting revision rejects the entire batch.
+        A deletion blocks older retries until cleanup. Automatic cleanup
+        retains edge tombstones for 30 days. Manual pruning can shorten this window.
+        Endpoints may be unpublished. Writing an edge never publishes a document.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EdgeBatch'
+      responses:
+        '200':
+          description: Counts of committed and unchanged edges after expanding targets.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EdgeBatchResponse'
+        '400':
+          $ref: '#/components/responses/Invalid'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '503':
+          $ref: '#/components/responses/Unavailable'
   /v1/surfaces/{surface}/policy:
     parameters:
       - name: surface
@@ -362,6 +396,84 @@ components:
         - $ref: '#/components/schemas/SeedVector'
         - type: object
           required: [name]
+    EdgeFields:
+      type: object
+      properties:
+        relation:
+          type: string
+          minLength: 1
+          maxLength: 64
+          default: related
+        target_id:
+          $ref: '#/components/schemas/Id'
+        targets:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Id'
+        weight:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 100
+          default: 1.0
+        reverse_weight:
+          type: number
+          minimum: 0
+          maximum: 100
+          description: Defaults to the forward weight. Set to zero for one-way traversal.
+      oneOf:
+        - required: [target_id]
+        - required: [targets]
+    EdgeMutation:
+      type: object
+      allOf:
+        - $ref: '#/components/schemas/EdgeFields'
+      unevaluatedProperties: false
+      required: [source_id, revision]
+      properties:
+        source_id:
+          $ref: '#/components/schemas/Id'
+        revision:
+          $ref: '#/components/schemas/Revision'
+        deleted:
+          type: boolean
+          default: false
+      if:
+        required: [deleted]
+        properties:
+          deleted: {const: true}
+      then:
+        not:
+          anyOf:
+            - required: [weight]
+            - required: [reverse_weight]
+    EdgeBatch:
+      type: object
+      additionalProperties: false
+      required: [space_id, edges]
+      properties:
+        space_id:
+          $ref: '#/components/schemas/Id'
+        edges:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items:
+            $ref: '#/components/schemas/EdgeMutation'
+    EdgeBatchResponse:
+      type: object
+      additionalProperties: false
+      required: [space_id, applied, unchanged]
+      properties:
+        space_id:
+          $ref: '#/components/schemas/Id'
+        applied:
+          type: integer
+          minimum: 0
+        unchanged:
+          type: integer
+          minimum: 0
     FloatRow:
       type: array
       minItems: 1
@@ -407,6 +519,23 @@ components:
               type: array
               minItems: 1
               items: {$ref: '#/components/schemas/FloatRow'}
+        - type: object
+          required: [type, edges]
+          additionalProperties: false
+          properties:
+            name: {}
+            space_id: {}
+            type: {const: graph}
+            edges:
+              type: array
+              description: May be empty on a document. A temporary seed needs at least one edge.
+              maxItems: 4096
+              items:
+                type: object
+                allOf:
+                  - $ref: '#/components/schemas/EdgeFields'
+                unevaluatedProperties: false
+                required: [relation]
     PolicyWrite:
       type: object
       additionalProperties: false
@@ -573,6 +702,22 @@ components:
           properties:
             mode:
               const: public
+            tags:
+              type: object
+              description: Match at least one exact metadata value per field. All fields must match.
+              minProperties: 1
+              propertyNames:
+                $ref: '#/components/schemas/Id'
+              additionalProperties:
+                oneOf:
+                  - type: string
+                    minLength: 1
+                  - type: array
+                    minItems: 1
+                    uniqueItems: true
+                    items:
+                      type: string
+                      minLength: 1
         - type: object
           additionalProperties: false
           required: [mode, document_ids]
@@ -597,12 +742,12 @@ components:
           description: Host attests complete prior app visibility history for this actor.
         seed_vectors:
           type: array
-          description: Temporary positive examples in existing app spaces. These never grant eligibility.
+          description: Temporary positive examples in registered spaces. Graph anchors need at least one edge. Restricted targets must be allowlisted.
           items: {$ref: '#/components/schemas/SeedVector'}
         seed_document_ids:
           type: array
           uniqueItems: true
-          description: Optional request-scoped positive examples within the host-authorized catalog scope. A seed never grants access to another document.
+          description: Public or allowlisted examples and known unpublished graph vertices. Seeds never grant display eligibility.
           items:
             $ref: '#/components/schemas/Id'
         request_id:
@@ -657,6 +802,9 @@ components:
                 $ref: '#/components/schemas/Revision'
               impression_token:
                 $ref: '#/components/schemas/Id'
+              via_document_id:
+                $ref: '#/components/schemas/Id'
+                description: Strongest positive graph bridge or direct seed. The bridge may be unpublished.
     Event:
       type: object
       additionalProperties: false

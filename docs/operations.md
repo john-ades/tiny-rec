@@ -1,6 +1,6 @@
 # Operating Tiny Rec
 
-Tiny Rec keeps its vector catalog, surface policies, user state, impression ledger, propensity audits, and trained model versions inside **one transactional SQLite database (`WAL` mode)**. Every operational CLI command targets that same `--db` path (default `.tiny-rec/service.sqlite`) and prints machine-readable JSON (`allow_nan=False`) to `stdout`.
+Tiny Rec keeps its vector and relational graph catalog, surface policies, user state, impression ledger, propensity audits, and trained model versions inside **one transactional SQLite database (`WAL` mode)**. Every operational CLI command targets that same `--db` path (default `.tiny-rec/service.sqlite`) and prints machine-readable JSON (`allow_nan=False`) to `stdout`.
 
 This guide covers production deployment topologies, the complete 13-command `tiny-rec` CLI reference, autonomous dense-first VW learning and randomized trials, manual model governance, ledger pruning and audit compaction, online backups, and `0.1 → 1.0` migration.
 
@@ -41,6 +41,8 @@ By default, the catalog caches dense vectors and multivector token rows in `floa
 `tiny-rec serve --ivf-min-docs 150000` sets the minimum number of single-part documents **in each dense space** for an in-memory spherical IVF-Flat index. This is the default. `Engine` and `create_app` accept the same positive integer as `ivf_min_docs`. Changing it requires a new engine. SQLite stores the original vectors in the same format.
 
 The default `cascade` search probes dense neighborhoods independently for each interest and dislike. Broad profiles can touch most of the index. A small allowlist usually gets an exhaustive scan. Set the surface's `feed.retrieval_mode` to `"exact"` for exhaustive retrieval, or set the index threshold above the largest space to avoid the build as well. Check recall on representative queries before enabling approximation for a new workload. Weakly clustered embeddings can have low recall. Host-provided `metadata.cluster` values avoid the separate cold cost of inferring display groups.
+
+Single dense spaces can use IVF together with graph signals. In a hybrid catalog, batch dense document changes when possible. Edits affecting the dense training population can trigger a full catalog rebuild on the next read to keep warm and cold results consistent. Standalone edge batches retain the dense partition within the graph overlay limits. Use [the graph & large-catalog benchmark](evaluation.md#measure-size-and-cost) to measure the next request after ten edge updates.
 
 For a dense space covering every document, the index adds two 32-bit row maps, one 32-bit vector per centroid, list offsets and up to 4,096 sample positions. With 384-dimensional `float16` vectors this adds about 1.57% of matrix bytes at 150,000 rows, 1.45% at 250,000 and 1.24% at one million. Narrower vectors have higher relative overhead. Allow additional memory for training during catalog loads and for concurrent requests.
 
@@ -99,6 +101,7 @@ Because every table, vector space, profile, and bandit model in Tiny Rec is stri
      - `100,000` live items: `~89 MiB` catalog heap (`~176 MB` process RSS), `~204 MB` disk, `~7.8 ms` warm p50, `0.2 ms` single-doc write refresh (`>115–130 recommend req/s` + `~900 event batches/s` per shard).
      - `250,000` live items (`SphericalIVF` active): `~223 MiB` catalog heap (`~345 MB` process RSS), `~510 MB` disk, `~7.7–22 ms` warm p50, `0.3 ms` single-doc write refresh.
      - `1,000,000` live items (`SphericalIVF` active): `~891 MiB` catalog heap (`~1.2–1.5 GB` process RSS), `~2.1 GB` disk, `~20–43 ms` warm p50.
+     - `Graph CSR & SphericalIVF ∪ Graph` overlay: `+8.02 MiB` heap (`~84 B/doc`) for `100,000` items with `1.2M` power-law edges (`0.65 ms` 16-ref signed walk, `0.41 ms` 10-edge delta refresh, `<= 104 KiB` sparse readout); `22.54 ms` single-worker warm p50 (`27.19 ms` p95) at `1,000,000` items + `6M` edges scoring `11.1%` of dense rows.
 3. **Zero-Downtime Live Tenant / Shard Migration**:
    - Copy a live shard online without blocking readers: `sqlite3 /data/shard-a.sqlite ".backup '/staging/shard-a-copy.sqlite'"`.
    - Ship the snapshot to the target node, briefly pause writes for the migrating tenant (`503 unavailable` triggers safe idempotent client retries), replay or sync final delta writes, switch the L7 route to the new node, and run `tiny-rec prune --app <migrated_app> --retention-days 1` once old retention windows close.
@@ -128,7 +131,7 @@ rec() { uv run --locked --no-dev tiny-rec "$@"; }
 | `versions` | `--app APP --surface SURF --revision REV [--model logistic\|vw] [--db PATH]` | List all trained versions, training diagnostics, and the currently `active` version (`0` = untrained content/fixed rule). |
 | `promote` | `--app APP --surface SURF --revision REV --version N [--model logistic\|vw] [--db PATH]` | Activate candidate `version` `N` for live serving. Verifies the active incumbent has not changed since `N` was trained. Promoting `vw` freezes automation. |
 | `rollback` | `--app APP --surface SURF --revision REV [--model logistic\|vw] [--db PATH]` | Revert active model to its recorded `parent_version` / `incumbent` (`0` returns to fixed rules / content prior). Rolling back `vw` freezes automation. |
-| `prune` | `[--db PATH] [--retention-days 30] [--app APP] [--as-of TS] [--compact-audits] [--vacuum] [--dry-run]` | Delete matured decisions, impressions, and orphaned `feed_inventories` older than `--retention-days` ($\ge 1.0$), optionally `zlib`-compressing retained $>24\text{h}$ audits and running `VACUUM`. |
+| `prune` | `[--db PATH] [--retention-days 30] [--app APP] [--as-of TS] [--compact-audits] [--vacuum] [--dry-run]` | Delete mature decisions, impressions and edge tombstones older than `--retention-days` (minimum 1 day). Remove unreferenced inventories and trim change logs. Optionally compress retained audits older than 24 hours and run `VACUUM`. |
 | `delete-profile` | `--app APP --actor KIND:ID [--db PATH] [--dry-run] [--vacuum]` | Preview or erase one user or guest across all surfaces, optionally checkpointing the WAL and reclaiming free pages. |
 | `claim-legacy` | `--app APP --space-id SPACE [--db PATH]` | One-time offline `0.1 → 1.0` migration assigning a verified host `space_id` to unidentified 384-d legacy blobs in `app`. |
 
@@ -145,12 +148,12 @@ rec inspect --db "$DB" --app demo --surface first-feed --revision 1 --request-id
 ```
 
 The JSON output contains three top-level keys:
-- **`response`**: Exact public HTTP response (`decision_id`, `policy_revision`, `profile_revision`, `items` with `impression_token`s).
+- **`response`**: Exact public HTTP response (`decision_id`, `policy_revision`, `profile_revision`, `items` with `impression_token`s and optional `via_document_id` bridge explanations).
 - **`vw_version`**: Integer VW model version used (`0` when using the content prior).
 - **`audit`**: Private decision ledger (automatically decompressed if compacted by `prune --compact-audits`), including:
   - `feed`: Resolved `strategy` (`dense`, `weighted`, `blend`, `fallback`, `cold`), `inventory` digest, `eligible_count`, `eligible_clusters`, `history_size`, `interest_weights`, `options`, and any `experiment` or `trial` arm assignment.
   - `retrieval`: Per-space `scored` document counts, `reference_count`, `rerank_pool`, and (when an adaptive model expands retrieval) `merged_pool` and `retrieved_by_model`.
-  - `candidates`: Shortlisted pool ($\le \max(64, \text{limit})$) with `prior`, per-space `signals` (`kind`, `raw`, `similarity`, `positive`, `negative`), post-selection `shadow_signals`, `cluster`, `exposures`, `interests`, `unexpected`, and `objective_probability` (when scored by a signal predictor).
+  - `candidates`: Shortlisted pool ($\le \max(64, \text{limit})$) with `prior`, optional `via_document_id`, per-space `signals` (`kind`, `raw`, `similarity`, `positive`, `negative`, and optional `via` on graph spaces), post-selection `shadow_signals`, `cluster`, `exposures`, `interests`, `unexpected`, and `objective_probability` (when scored by a signal predictor).
   - `slots`: Ordered selection trace recording `action_index`, conditional `probability`, `entropy_bits`, slot `intent` (`interest`, `discovery`, `rank`, `control`), hex `support` bitmask, and pairwise cosine similarities (`max_similarity`, `adjacent_similarity`).
   - `timing_ms`: Internal engine durations (`prepare`, `rank`, `before_decision_write`).
 
@@ -318,6 +321,14 @@ rec prune --db "$DB" --retention-days 30 --compact-audits
 # Optional: during a brief maintenance window, checkpoint WAL and reclaim disk pages
 rec prune --db "$DB" --retention-days 30 --compact-audits --vacuum
 ```
+
+### Edge tombstone retention
+
+Deleting a standalone edge immediately removes it from traversal. Tiny Rec records the deletion time and rejects stale revisions with `409 revision_conflict` while the tombstone exists. Every 256 catalog generations, the app automatically removes edge tombstones at least 30 days old. Replaying an identical deletion leaves its timestamp unchanged. Document tombstones remain in the catalog.
+
+`tiny-rec prune` removes edge tombstones older than `--retention-days` (default 30). The JSON field `edge_tombstones_deleted` reports the count in both previews and applied runs. A shorter retention period allows earlier cleanup. A longer period leaves the automatic 30-day sweep in effect. Retire old retry queues before cleanup because a delayed write can recreate an edge once its revision record is gone. Applying prune also trims the catalog and graph change logs to the latest 4,096 generations per selected app.
+
+On upgrade, Tiny Rec assigns Unix time zero to edge tombstones created without a deletion timestamp. Those rows become eligible at the next cleanup.
 
 ### Safety Invariants of `tiny-rec prune`
 

@@ -10,7 +10,7 @@ import zlib
 from contextlib import closing
 from pathlib import Path
 
-from .engine import DECISION_TTL, _check_actor_key, _delete_actor
+from .engine import DECISION_TTL, _check_actor_key, _delete_actor, _trim_change_logs
 from .store import connect, initialize, loads
 
 _BATCH_SIZE = 500
@@ -116,7 +116,7 @@ def prune(
     vacuum: bool = False,
     dry_run: bool = False,
 ):
-    """Purge matured, expired decisions/inventories and optionally compact retained audits.
+    """Purge expired decisions, inventories and edge tombstones and optionally compact audits.
 
     Never removes decisions still inside the 24h idempotency TTL, an open policy
     objective/experiment window, or a currently running adaptive trial.
@@ -229,6 +229,21 @@ def prune(
                 (app, app),
             )
             inventories_deleted = stale.fetchone()[0] if dry_run else stale.rowcount
+            # Keep the (app, deleted_at) index seekable for a single tenant.
+            scope = "" if app is None else " AND app=:app"
+            expired = db.execute(
+                f"{action} graph_edges WHERE alive=0 AND deleted_at < :cutoff{scope}",
+                {"app": app, "cutoff": cutoff},
+            )
+            edge_tombstones_deleted = (
+                expired.fetchone()[0] if dry_run else expired.rowcount
+            )
+            if not dry_run:
+                for owner, generation in db.execute(
+                    "SELECT app,generation FROM catalogs WHERE ? IS NULL OR app=?",
+                    (app, app),
+                ):
+                    _trim_change_logs(db, owner, generation)
 
         vacuumed = False
         if vacuum and not dry_run:
@@ -242,6 +257,7 @@ def prune(
         "decisions_deleted": deleted,
         "impressions_deleted": impressions_deleted,
         "inventories_deleted": inventories_deleted,
+        "edge_tombstones_deleted": edge_tombstones_deleted,
         "audits_compacted": compacted,
         "decisions_retained": retained,
         "protected_decisions": protected,

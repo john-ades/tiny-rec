@@ -1,0 +1,13 @@
+{
+  "methods.hybrid_graph.ndcg": {"min": 0.95},
+  "methods.hybrid_graph.via_accuracy": {"min": 0.95},
+  "gains.hybrid_minus_dense_ndcg": {"min": 0.80},
+  "gains.emergent_minus_one_hop_ndcg": {"min": 0.90},
+  "tasks.deep_hierarchy.ndcg": {"min": 0.90},
+  "tasks.deep_hierarchy.unrelated_reached_rate": {"max": 0.0},
+  "tasks.social_antispam.ndcg": {"min": 0.92},
+  "tasks.social_antispam.spam_rate": {"max": 0.0},
+  "tasks.social_antispam.spam_reached_rate": {"max": 0.0},
+  "tasks.signed_collateral.repulsion_rate": {"min": 0.95},
+  "gains.vw_minus_best_control_ndcg": {"min": 0.65}
+}

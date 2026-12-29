@@ -27,6 +27,44 @@ def words(text):
     )
 
 
+# Only structural fields become graph entities. Audience hashes, measurements
+# and broad filters such as meal type remain in the existing numeric spaces.
+ENTITY_WEIGHTS = {
+    "artist": 1.4,
+    "author": 1.1,
+    "tag": 1.0,
+    "list": 0.85,
+    "culture": 0.9,
+    "city": 0.9,
+    "make": 1.1,
+    "tool": 1.3,
+    "term": 0.8,
+    "album": 1.3,
+    "composer": 1.0,
+    "skill": 1.0,
+    "genre": 0.4,
+}
+
+
+def _entities(row):
+    for feature in sorted(row["features"]):
+        kind, _, value = feature.partition("/")
+        if value and kind in ENTITY_WEIGHTS:
+            yield kind, value
+    details = row.get("details", {})
+    yield "author", details.get("author")
+    yield "album", details.get("facts", {}).get("Album")
+    for section, kind in (
+        ("Composers", "composer"),
+        ("Tags", "tag"),
+        ("Skills", "skill"),
+    ):
+        for value in details.get(section, ()):
+            yield kind, value
+    if row.get("labels"):
+        yield "genre", row["labels"][0]
+
+
 @dataclass
 class Dataset:
     items: dict[str, dict]
@@ -52,6 +90,39 @@ class Dataset:
         keys = sorted({k for item in self.items.values() for k in item["features"]})
         self.audience = [k for k in keys if k.startswith(("rater/", "audience/"))]
         self.content = [k for k in keys if not k.startswith(("rater/", "audience/"))]
+        self.bridge_labels = {doc: row["name"] for doc, row in self.items.items()}
+        self.doc_edges: dict[str, list[dict]] = {}
+        self.graph_edges: list[dict] = []
+        for doc, row in self.items.items():
+            edges = {}
+            for kind, value in _entities(row):
+                if not value:
+                    continue
+                name = str(value).strip()
+                if not name or name in ("Unknown artist", "Unspecified"):
+                    continue
+                hub = f"{kind}:{name.lower() if kind == 'tag' else name}"
+                label = {
+                    "author": f"Chef {name}",
+                    "tag": f"#{name}",
+                    "list": f"Playlist · {name}",
+                    "album": f"Album · {name}",
+                    "term": name.title(),
+                }.get(kind, name)
+                self.bridge_labels.setdefault(hub, label)
+                edges[hub] = {
+                    "relation": kind,
+                    "target_id": hub,
+                    "weight": ENTITY_WEIGHTS[kind],
+                }
+            for other in row.get("related_ids", ()):
+                if other in self.items and other != doc:
+                    edges[other] = {"relation": "co_visit", "target_id": other}
+            # Stable order keeps inline document fingerprints valid on restart.
+            self.doc_edges[doc] = [edges[k] for k in sorted(edges)]
+            self.graph_edges.extend(
+                {"source_id": doc, **edge} for edge in self.doc_edges[doc]
+            )
 
     def vector(self, features):
         return {

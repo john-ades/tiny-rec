@@ -2,7 +2,7 @@
 
 Tiny Rec ships a comprehensive, read-only evaluation and benchmarking harness (`evals/`) organized around three distinct scientific questions:
 
-1. **Slate Structure & Relevance Alignment**: Does each recommended slate cover distinct user interests, avoid redundant near-duplicates, and surface relevant candidates across dense, sparse, and multivector spaces? *(Evaluated offline on exhaustively graded catalogs without user logs.)*
+1. **Slate Structure & Relevance Alignment**: Does each recommended slate cover distinct user interests, avoid redundant near-duplicates, and surface relevant candidates across dense, sparse, multivector, and relational graph spaces? *(Evaluated offline on exhaustively graded catalogs without user logs.)*
 2. **Out-of-Time Predictive Calibration**: Do learned visit scorers and Vowpal Wabbit signal models accurately predict future user actions on unseen timestamps without position-bias distortion or actor overfitting? *(Evaluated on mature, coverage-attested display ledgers and chronological rating archives.)*
 3. **Causal Incremental Lift**: Did recommendations **cause** more retained user outcomes than a simpler baseline or no feed at all? *(Established strictly via user-randomized Intention-to-Treat trials with complete all-channel outcome capture.)*
 
@@ -26,6 +26,7 @@ Every `python -m evals` subcommand enforces four reproducibility and safety inva
 | --- | :---: | --- |
 | `cases` | No *(uses Granite)* | Cold-start single-space relevance, diversity, negative controls, and exploration-rate sweep ([`evals/cases.json`](../evals/cases.json)). |
 | `hybrid` | No *(uses Granite)* | 208-document 3-space (`dense` + `terms` + `phrases` MaxSim) cascade recall, RRF, and CCB replay check ([`evals/hybrid.json`](../evals/hybrid.json)). |
+| `graph` | No downloads | Checks multi-hop retrieval, bridge explanations, signed feedback and one-way social links on a synthetic catalog. |
 | `adaptive` | No *(uses Granite)* | 48-case (`validation` / `test`) dense-first parity, signed multi-interest (`2 pos + 1 neg`), and exact-SKU benchmark ([`evals/adaptive.json`](../evals/adaptive.json)). |
 | `report` | Yes *(read-only)* | Full snapshot & longitudinal audit of a recorded surface ledger (ranking, diversity, novelty, fatigue, Gini, trajectories, OPE, and A/B trials). |
 | `signals` | Yes *(read-only)* | Out-of-time (`--train-end < --as-of`) VW `signals` / `personal` log-loss, calibration, and leave-one-space-out bootstrap ablation. |
@@ -74,6 +75,22 @@ uv run --locked --group eval python -m evals hybrid \
 
 - Single spaces (`dense`, `terms`, `phrases`), `dense_sparse`, Reciprocal Rank Fusion (`rrf` summing $\frac{1}{60 + \text{rank}}$ across positive lists to depth 64), exhaustive 3-space fusion (`exact`), two-stage shortlist fusion (`cascade`), sampled `prior_feed`, `fixture_vw` (CCB), and three negative controls (`random`, `empty`, `shuffled`).
 - [`evals/hybrid-gates.json`](../evals/hybrid-gates.json) verifies `dense` NDCG@5 $\ge 0.99$ and `cascade` **`candidate_recall` $\ge 0.95$** across all 8 queries (measuring the fraction of `exact` top-5 items preserved in `cascade`'s bounded reranking pool; current `1.0.0` achieves `1.000` recall and `0.9789` NDCG@5).
+
+### Verify multi-hop graph retrieval
+
+```sh
+uv run --locked --group eval python -m evals graph \
+  --gates evals/graph-gates.json \
+  --output graph-result.json --plot graph-result.png
+```
+
+The [offline fixture](../evals/graph.py) combines 319 published documents, 131 unpublished hubs, 32-dimensional topic vectors and a `relations-v1` graph. It reserves five development queries for the VW signal model and a shuffled-label control. The 40 held-out queries cover shared cast, new tags reached from ten movies, tracks on sibling albums, directed creator endorsements and dislikes that overlap a favorite genre. Dense features deliberately favor distractors in the cross-topic cases.
+
+- `ndcg` and `recall` measure the top five for each method. The one-hop control returns only directly linked candidates. `via_accuracy` checks the returned hybrid items against the authored bridge IDs.
+- `feed_ndcg` averages 20 matched random seeds per query using the serving mask and epsilon draw on each fixed set of scores. The hybrid combines one part dense with four parts graph.
+- [CI gates](../evals/graph-gates.json) also check that one-way links never give spam posts a positive score, that the 300-item hub does not spread to unrelated tracks, and that the disliked actor's other films receive negative scores.
+
+These synthetic judgments test the multi-hop retrieval, anti-spam, and bridge-provenance rules (see [Research Foundation §9.4](research.md#94-multi-hop-relational-graph-retrieval--bridge-provenance-evalsgraph)). Measure predictive quality separately on the historical data below.
 
 ### Verify dense-first & signed multi-interest retrieval (`adaptive`)
 
@@ -170,7 +187,11 @@ uv run --locked --group eval python -m evals ratings \
   --plot ratings-val.png
 ```
 
-[`evals/ratings.py`](../evals/ratings.py) divides the timeline globally at the 60th and 80th percentile timestamps (`--split validation` fits `0..60%` and tests `60..80%`; `--split test` refits `0..80%` and tests `80..100%`), predicting `rating >= 4.0` from trailing 20-item `genre` cosine, release `decade` matches, and Beta(2,2)-smoothed `community` approval while scoring entire same-second batches *before* advancing histories so concurrent ratings never leak.
+[`evals/ratings.py`](../evals/ratings.py) divides the timeline at the 60th and 80th percentile timestamps. `--split validation` fits the first 60% and scores the next 20%. `--split test` refits the first 80% and scores the final 20%. The baseline predicts `rating >= 4.0` from trailing 20-item `genre` cosine, release `decade` matches, and Beta(2,2)-smoothed `community` approval. Every rating in a given second is scored before updating viewer histories and community counts.
+
+`with_graph` fits the same examples with an extra graph signal from the viewer's signed history. The graph uses static genre and decade links weighted 0.45 and 0.25, respectively. It adds a unit-weight link to each normalized user tag only after the tag's timestamp. Repeated tags on the same movie count once. Scores use the serving walk and its 75th-percentile calibration across reached movies.
+
+Compare `models.signals` with `with_graph.models.signals` for log loss, Brier score and PR-AUC. The prior stays fixed so removing the graph feature recovers the original baseline. In `with_graph.vs_baseline_signals`, a positive `loss_minus_signals` favors the graph model. The 95% interval resamples whole users. This measures post-watch star-threshold prediction among already-rated movies, where viewers chose which movies to rate and `88%–89%` of `ml-latest-small` titles carry no prior user tags (see the documented null result and diagnostic analysis in [Research Foundation §9.8](research.md#98-negative-results-null-findings--rejected-mechanisms)).
 
 ---
 
@@ -260,9 +281,16 @@ uv run --locked --group eval python -m evals bench \
   --fast-load --documents 250000 --requests 40 --workers 4 \
   --retrieval-mode exact --output bench-250k-exact.json
 
-# 4. Off-copy model training & serialization cost
+# 4. Probe dense IVF lists and include graph discoveries
+uv run --locked --group eval python -m evals bench \
+  --fast-load --documents 250000 --requests 20 --workers 4 --ivf-min-docs 150000 \
+  --edges-per-doc 8 --output bench-250k-graph.json
+
+# 5. Off-copy model training & serialization cost
 uv run --locked --group eval python -m evals train-cost \
   --db .tiny-rec/quickstart.sqlite --app demo --surface first-feed --revision 1
 ```
 
-Pass `--fast-load` when benchmarking $10^5\text{--}10^6$ documents so synthetic catalog setup uses batched SQLite writes and explicit host topic clusters rather than hundreds of thousands of sequential single-document HTTP `PUT` calls; inspect `retrieval.scored` in the output JSON to compare how many vectors `SphericalIVF` (`cascade`) evaluated relative to `exact`. Add `--granite` on a 384-d dense benchmark to include real host-side ONNX text encoding and measure the cached encoder's separate disk and RSS footprint alongside Tiny Rec's lightweight runtime footprint.
+Pass `--fast-load` on large catalogs to use batched SQLite writes and explicit host topic clusters. Inspect `retrieval.scored` to compare how many vectors `SphericalIVF` (`cascade`) evaluated relative to `exact`. Add `--granite` on a 384-d dense benchmark to include real host-side ONNX text encoding and measure the cached encoder's separate disk and RSS footprint.
+
+`--edges-per-doc` defaults to zero and must be less than the document count. A positive value adds directed ring and hub links, then seeds requests with `d0`. The report separates `edge_indexing` from document writes. `edge_refresh` times the next recommendation after an edge batch, including catalog refresh and ranking. The graph count in `retrieval.scored` includes participating documents with zero scores.

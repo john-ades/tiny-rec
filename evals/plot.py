@@ -98,6 +98,29 @@ def draw(report, command, path):
                 for k in ("default", "equal", "weighted")
             ],
         )
+    elif command == "graph":
+        labels = {
+            "hybrid_graph": "Tiny Rec",
+            "graph_only": "Graph only",
+            "dense_only": "Dense only",
+            "one_hop": "One hop",
+            "vw_signals": "VW signals",
+            "shuffled": "Shuffled labels",
+            "random": "Random",
+        }
+        panel(
+            a,
+            "NDCG@5 by method",
+            [(label, report["methods"][key]["ndcg"]) for key, label in labels.items()],
+        )
+        panel(
+            b,
+            "NDCG@5 by multi-hop task",
+            [
+                (key.replace("_", " ").capitalize(), task["ndcg"])
+                for key, task in report["tasks"].items()
+            ],
+        )
     elif command == "hybrid":
         panel(
             a,

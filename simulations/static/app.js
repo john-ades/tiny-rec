@@ -255,6 +255,7 @@ function listing(app, items, query, activity, total, learning) {
     <div class="meta"><span>${esc(item.labels[0])} · ${esc(item.meta)}</span>
       ${item.rating != null ? `<span class="stars">★ <b>${item.rating}</b> / ${app === "restaurants" ? 2 : 5}</span>` : ""}</div>
     <h3>${esc(item.name)}</h3>${item.location || item.subtitle ? `<p>${esc(item.location || item.subtitle)}</p>` : ""}
+    ${!activity && item.via ? `<span class="via">Via ${esc(item.via)}</span>` : ""}
     ${activity ? `<small>${new Date(item.opened * 1000).toLocaleDateString()} · ${ratingText(app, item.value)}</small>` : ""}
   </a>`,
     )
@@ -336,6 +337,7 @@ function detail(app, item, back, activeRoute) {
         <h1>${esc(item.name)}</h1>
         ${item.subtitle && !item.labels.includes(item.subtitle) ? `<p class="subtitle">${esc(item.subtitle)}</p>` : ""}
         ${item.rating != null ? `<div class="community"><span class="stars">★</span> ${item.rating} / ${app === "restaurants" ? 2 : 5} · ${item.reviews} community ratings</div>` : ""}
+        ${item.via ? `<div class="via-detail">Connected via <strong>${esc(item.via)}</strong></div>` : ""}
         <details class="score"><summary><strong>${scoreText(item.score)}</strong> Personalization score ${icon("down")}</summary>
           <p>Your match when recommended, from −100 to +100. It reflects your preferences and earlier activity. Your next picks will reflect new feedback.</p></details>
         <div id="rating"></div><small aria-live="polite" id="saved"></small>

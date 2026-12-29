@@ -144,9 +144,8 @@ def create_app(
         err = next(validator(schema).iter_errors(data), None)
         if err is not None:
             path = ".".join(str(k) for k in err.absolute_path) or "body"
-            raise engine.Failure(
-                400, "invalid_request", f"Invalid {path} ({err.validator})."
-            )
+            code = "invalid_edge" if schema == "EdgeBatch" else "invalid_request"
+            raise engine.Failure(400, code, f"Invalid {path} ({err.validator}).")
         return data
 
     def open_db():
@@ -203,8 +202,19 @@ def create_app(
                 400, "invalid_revision", "Supply a positive integer revision."
             ) from None
         return await run_in_threadpool(
-            tx, core.document, auth["app"], document_id, revision, None
+            tx, core.document, auth["app"], document_id, revision, None, now()
         )
+
+    @api.post("/v1/edges")
+    async def edges(request: Request):
+        auth = authenticate(request, "catalog")
+        raw = await read_raw(request)
+
+        def run():
+            b = parse_payload(raw, "EdgeBatch")
+            return tx(core.edges, auth["app"], b, now())
+
+        return await run_in_threadpool(run)
 
     @api.put("/v1/surfaces/{surface}/policy")
     async def policy(surface: str, request: Request):

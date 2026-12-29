@@ -3,7 +3,8 @@
 import json
 import math
 from collections import defaultdict
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -17,14 +18,111 @@ class IncompatibleSpace(ValueError):
     pass
 
 
+class InvalidEdge(ValueError):
+    pass
+
+
 @dataclass
 class Block:
     kind: str
     rows: list
+    # Inline documents retain relation keys for storage. Seed rows need only
+    # the coalesced outgoing weights, one dict per ephemeral anchor.
+    edges: dict[tuple[str, str], tuple[float, float]] = field(default_factory=dict)
 
     @property
     def width(self):
-        return 0 if self.kind == "sparse" else self.rows[0].shape[-1]
+        return 0 if self.kind in ("sparse", "graph") else self.rows[0].shape[-1]
+
+
+_INLINE_FIELDS = {"relation", "target_id", "targets", "weight", "reverse_weight"}
+_MUTATION_FIELDS = _INLINE_FIELDS | {"source_id", "revision", "deleted"}
+
+
+def _edge_id(value):
+    if not isinstance(value, str) or not value:
+        raise InvalidEdge("Supply nonempty string identifiers.")
+    return value
+
+
+def _expand_edge(item, source_id, *, standalone=False):
+    fields = _MUTATION_FIELDS if standalone else _INLINE_FIELDS
+    if not isinstance(item, Mapping) or item.keys() - fields:
+        raise InvalidEdge("Invalid edge fields.")
+    relation = item.get("relation", "related" if standalone else None)
+    if not isinstance(relation, str) or not 1 <= len(relation) <= 64:
+        raise InvalidEdge("Supply a relation between 1 and 64 characters.")
+    if ("target_id" in item) == ("targets" in item):
+        raise InvalidEdge("Supply exactly one of target_id or targets.")
+    targets = item["targets"] if "targets" in item else [item["target_id"]]
+    if not isinstance(targets, list) or not targets:
+        raise InvalidEdge("Supply at least one target.")
+    deleted = item.get("deleted", False)
+    if type(deleted) is not bool:
+        raise InvalidEdge("Supply a boolean deleted flag.")
+    if deleted:
+        if "weight" in item or "reverse_weight" in item:
+            raise InvalidEdge("Deleted edges cannot have weights.")
+        weight = reverse = 0.0
+    else:
+        weight = item.get("weight", 1.0)
+        reverse = item.get("reverse_weight", weight)
+        if type(weight) not in (float, int) or not 0 < weight <= 100:
+            raise InvalidEdge("Supply a positive weight at most 100.")
+        if type(reverse) not in (float, int) or not 0 <= reverse <= 100:
+            raise InvalidEdge("Supply a reverse weight between 0 and 100.")
+        weight = float(np.float32(weight))
+        reverse = float(np.float32(reverse)) or 0.0
+        if weight == 0:
+            raise InvalidEdge("Weight must be positive at float32 precision.")
+    for target in targets:
+        if _edge_id(target) == source_id:
+            raise InvalidEdge("Self-loop edges are not permitted.")
+        yield relation, target, weight, reverse
+
+
+def edge_batch(body):
+    """Expand standalone writes into unique, revisioned triples before any writes."""
+    if not isinstance(body, Mapping) or body.keys() != {"space_id", "edges"}:
+        raise InvalidEdge("Supply a space_id and edges.")
+    space = _edge_id(body["space_id"])
+    if space == LEGACY:
+        raise IncompatibleSpace("Reserved space. Choose a versioned host space ID.")
+    edges = body["edges"]
+    if not isinstance(edges, list) or not 1 <= len(edges) <= 10000:
+        raise InvalidEdge("Supply between 1 and 10000 edge mutations.")
+    changes = []
+    seen = set()
+    for item in edges:
+        if not isinstance(item, Mapping):
+            raise InvalidEdge("Supply an edge mutation object.")
+        source = _edge_id(item.get("source_id"))
+        revision = item.get("revision")
+        if type(revision) is not int or not 1 <= revision <= 2**63 - 1:
+            raise InvalidEdge("Supply a positive integer revision.")
+        for relation, target, w, rw in _expand_edge(item, source, standalone=True):
+            key = (source, relation, target)
+            if key in seen:
+                raise InvalidEdge("Duplicate edge triple in batch.")
+            seen.add(key)
+            changes.append((*key, revision, item.get("deleted", False), w, rw))
+    return space, changes
+
+
+def _graph_row(part, block, source_id, is_seed):
+    edges = part.get("edges")
+    if not isinstance(edges, list) or len(edges) > 4096 or (is_seed and not edges):
+        raise InvalidEdge("Supply up to 4096 edges and at least one for a graph seed.")
+    records = {} if is_seed else block.edges
+    row = {}
+    for item in edges:
+        for relation, target, w, rw in _expand_edge(item, source_id):
+            key = (relation, target)
+            if key in records:
+                raise InvalidEdge("Duplicate edge triple in graph part.")
+            records[key] = (w, rw)
+            row[target] = row.get(target, 0.0) + w
+    return row
 
 
 def unit(matrix):
@@ -39,7 +137,7 @@ def unit(matrix):
     return (x / np.linalg.norm(x, axis=1, keepdims=True)).astype("<f4")
 
 
-def parse(parts):
+def parse(parts, *, is_seed=False, source_id=None):
     result: dict[str, Block] = {}
     for part in parts:
         space = part["space_id"]
@@ -49,7 +147,10 @@ def parse(parts):
         block = result.setdefault(space, Block(kind, []))
         if kind != block.kind:
             raise IncompatibleSpace("A space must have one representation.")
-        if kind == "sparse":
+        if kind == "graph":
+            _edge_id(space)
+            row = _graph_row(part, block, source_id, is_seed)
+        elif kind == "sparse":
             ids, values = part["indices"], part["values"]
             if any(type(i) is not int or not 0 <= i <= 2**63 - 1 for i in ids) or len(
                 set(ids)
@@ -96,6 +197,8 @@ def encode(blocks):
     blob = bytearray()
     layout = []
     for space, b in blocks.items():
+        if b.kind == "graph":
+            continue
         lengths = []
         for row in b.rows:
             if b.kind == "sparse":
@@ -144,6 +247,7 @@ def claim_legacy(db, app, space):
         )
         # A bulk layout change has no single document ID to replay.
         db.execute("DELETE FROM catalog_changes WHERE app=?", (app,))
+        db.execute("DELETE FROM graph_changes WHERE app=?", (app,))
     return updated
 
 
@@ -186,7 +290,7 @@ def decode(blob, layout, *, legacy=LEGACY):
 
 def center(block):
     """For grouping only. Preserve token rows for directional relevance."""
-    if block.kind == "sparse":
+    if block.kind in ("sparse", "graph"):
         merged = defaultdict(float)
         for row in block.rows:
             for i, x in row.items():

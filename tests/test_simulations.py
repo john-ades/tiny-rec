@@ -271,6 +271,56 @@ def test_isolation_validation_and_session(client):
     assert client.get("/").is_success
 
 
+def test_graph_bridge_via_attribution_on_feed_and_item_page(client):
+    start(client)
+    before = feed(client)
+    assert all("via" not in card for card in before)
+    seed = next(card for card in before if card["name"] == "Rice 2")
+    ref = {"id": seed["id"], "token": seed["token"]}
+
+    def rice_three(query=""):
+        return next(
+            card for card in feed(client, query=query) if card["name"] == "Rice 3"
+        )
+
+    def detail(card):
+        return client.get(REC + "/items/" + card["token"]).raise_for_status().json()
+
+    post(client, REC + "/event", **ref, action="rate", revision=1, value=5)
+    linked = rice_three()
+    assert linked["score"] > 0
+    assert linked["via"] == detail(linked)["via"] == "#rice"
+    assert rice_three("Rice 3")["via"] == "#rice"
+    post(client, REC + "/event", **ref, action="rate", revision=2, value=None)
+    cleared = rice_three()
+    assert (
+        cleared["score"] == 0 and "via" not in cleared and "via" not in detail(cleared)
+    )
+    assert detail(linked)["via"] == "#rice"  # Pinned to its original decision.
+    post(client, REC + "/event", **ref, action="open")
+    assert rice_three()["via"] == "#rice"
+    assert all(
+        "via" not in item for item in client.get(REC + "/history").json()["items"]
+    )
+    post(client, REC + "/event", **ref, action="rate", revision=3, value=1)
+    assert "via" not in rice_three()
+
+
+def test_simulation_graph_excludes_audience_and_deduplicates_tags(catalogs):
+    recipes = catalogs["recipes"]
+    assert recipes.bridge_labels["author:1"] == "Chef 1"
+    assert recipes.bridge_labels["tag:rice"] == "#rice"
+    assert recipes.bridge_labels["1"] == "Rice 1"
+    assert [e["target_id"] for e in recipes.doc_edges["1"]] == [
+        "author:1",
+        "genre:Italian",
+        "tag:rice",
+    ]
+    restaurants = catalogs["restaurants"]
+    assert restaurants.bridge_labels["city:San Luis Potosí"] == "San Luis Potosí"
+    assert all(e["relation"] in {"city", "genre"} for e in restaurants.graph_edges)
+
+
 def test_activity_rating_is_organic_and_checks_ownership(client, tmp_path):
     start(client)
     item = feed(client)[0]
@@ -307,6 +357,7 @@ def test_learning_after_display_and_positive_rating(client, tmp_path):
         assert set(json.loads(row[0])["retrieval"]["scored"]) == {
             "content-v1",
             "audience-v1",
+            "relations-v1",
         }
         assert bandit.versions(db, "recipes", "discover", 2)["active"] == 0
 
@@ -361,7 +412,13 @@ def test_only_first_eligible_candidate_is_trained_and_never_activated(
         result = bandit.versions(db, *scope)
         assert result["active"] == 0 and len(result["versions"]) == 1
         candidate = result["versions"][0]
-        assert candidate["signals"]["spaces"] == {"content-v1": 20, "audience-v1": 10}
+        # The first ten displays use only onboarding choices. Each account's
+        # second display has an active item, enabling audience and graph.
+        assert candidate["signals"]["spaces"] == {
+            "content-v1": 20,
+            "audience-v1": 10,
+            "relations-v1": 10,
+        }
         assert candidate["retained"]["actions"] == 10
         assert not bandit.versions(db, "restaurants", "discover", 2)["versions"]
         bandit.promote(db, *scope, 1)
@@ -519,3 +576,40 @@ def test_upgrade_preserves_old_tokens_and_does_not_recredit_likes(
     with closing(store.connect(path)) as db:
         rows, counts = bandit._rewards(db, ("recipes", "discover", 2), end)
         assert not rows and counts["already_held"] == 1
+
+
+def test_graph_upgrade_keeps_vector_only_v2_and_restarts_cleanly(
+    catalogs, tmp_path, monkeypatch
+):
+    path = tmp_path / "simulations.sqlite"
+    with monkeypatch.context() as m:
+        m.setattr(catalogs["recipes"], "graph_edges", [])
+        with TestClient(create_app(tmp_path, catalogs)) as previous:
+            start(previous)
+            old = next(item for item in feed(previous) if item["id"] == "2")
+    with TestClient(create_app(tmp_path, catalogs)) as upgraded:
+        post(upgraded, REC + "/login", **LOGIN)
+        post(upgraded, REC + "/event", action="open", id="2", token=old["token"])
+        (new,) = feed(upgraded, query="Rice 3")
+        assert new["via"] == "#rice"
+        post(upgraded, REC + "/event", action="$visible", id="3", token=new["token"])
+        assert upgraded.get(REC + "/history").json()["learning"]["displayed"] == 1
+    with closing(store.connect(path)) as db:
+        assert (
+            "relations-v1"
+            not in engine.get_policy(db, "recipes", "discover", 2)["feed"][
+                "space_weights"
+            ]
+        )
+        assert recommender.active_revision(db, "recipes") == 3
+        assert recommender.active_revision(db, "restaurants") == 2
+        assert [
+            tuple(row)
+            for row in db.execute(
+                "SELECT policy_revision,document_id FROM events WHERE token IS NOT NULL ORDER BY rowid"
+            )
+        ] == [(2, "2"), (3, "3")]
+        generations = dict(db.execute("SELECT * FROM catalogs"))
+        create_app(tmp_path, catalogs)
+        assert dict(db.execute("SELECT * FROM catalogs")) == generations
+        assert recommender.active_revision(db, "recipes") == 3

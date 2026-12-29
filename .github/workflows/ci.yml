@@ -65,6 +65,8 @@ jobs:
           uv run --no-sync python -m examples.sparse_search
       - name: Run benchmark smoke test
         run: uv run --no-sync python -m evals bench --documents 200 --requests 20 --limit 5 --output "$RUNNER_TEMP/ci-bench.json"
+      - name: Check offline graph retrieval
+        run: uv run --no-sync python -m evals graph --gates evals/graph-gates.json --output "$RUNNER_TEMP/ci-graph.json" --plot "$RUNNER_TEMP/ci-graph.png"
       - name: Build sdist and test the wheel in isolation
         run: |
           uv build --out-dir "$RUNNER_TEMP/dist"
