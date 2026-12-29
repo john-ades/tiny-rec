@@ -10,10 +10,10 @@ This guide covers production deployment topologies, the complete 13-command `tin
 
 ### 1. Local / Bare-Metal Service (`uv` + `systemd`)
 
-Tiny Rec runs on **Python 3.11** (prebuilt wheels for macOS, Linux `x86_64`/`aarch64`, and Windows `x64`) with zero network calls or GPU drivers. Bind `tiny-rec serve` to loopback (`127.0.0.1`) or a private VPC interface behind your application backend:
+Tiny Rec runs on **Python 3.11–3.14** (prebuilt wheels for macOS, Linux `x86_64`/`aarch64`, and Windows `x64`) with zero network calls or GPU drivers. Bind `tiny-rec serve` to loopback (`127.0.0.1`) or a private VPC interface behind your application backend:
 
 ```sh
-uv sync --locked --no-dev --python 3.11
+uv sync --locked --no-dev
 mkdir -p /var/lib/tiny-rec
 chmod 700 /var/lib/tiny-rec
 
@@ -63,7 +63,7 @@ By default the benchmark publishes documents over HTTP. `--fast-load` writes bat
 
 ### 2. Container Deployment (`Dockerfile`)
 
-The repository [`Dockerfile`](../Dockerfile) builds a minimal `python:3.11-slim` image running as non-root user `tinyrec` with `/data` mounted as a persistent volume:
+The repository [`Dockerfile`](../Dockerfile) builds a minimal `python:3.11-slim` image by default (configurable via `--build-arg PYTHON_VERSION=3.14`) running as non-root user `tinyrec` with `/data` mounted as a persistent volume:
 
 ```sh
 docker build -t tiny-rec:1.0.0 .

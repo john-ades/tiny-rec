@@ -281,7 +281,7 @@ Positive paths carry the strongest bridge ID, breaking equal deliveries by lexic
 
 ## 5. Embedded In-Process Python API
 
-In addition to running `tiny-rec serve` over HTTP, trusted Python 3.11 applications (such as the [`simulations/`](../simulations/app.py) host) can embed Tiny Rec directly in-process and share SQLite transactions between host tables and the recommendation ledger:
+In addition to running `tiny-rec serve` over HTTP, trusted Python 3.11–3.14 applications (such as the [`simulations/`](../simulations/app.py) host) can embed Tiny Rec directly in-process and share SQLite transactions between host tables and the recommendation ledger:
 
 ```python
 import time

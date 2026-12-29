@@ -8,7 +8,7 @@
   <p>
     <a href="https://github.com/john-ades/tiny-rec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/john-ades/tiny-rec/ci.yml?branch=main&label=CI" alt="CI Status" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.0.0-b43c1c" alt="Version 1.0.0" /></a>
-    <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11-116150" alt="Python 3.11" /></a>
+    <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11--3.14-116150" alt="Python 3.11–3.14" /></a>
     <a href="Dockerfile"><img src="https://img.shields.io/badge/wheel-114%20KB%20%C2%B7%20CPU--only-222720" alt="114 KB Wheel · CPU-Only" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-blue" alt="0BSD License" /></a>
   </p>
@@ -39,7 +39,7 @@ Your application backend owns source content, access control, and embedding enco
 - **Bounded Two-Timescale User Memory**: Recent active interactions stay at full multi-part resolution while older history compresses into $O(1)$-probed, recency-decayed catalog medoids ($\le 16$ positive references)—keeping returning-reader latency flat regardless of lifetime history length.
 - **Whole-Slate Diversity, Discovery & Exact Propensities**: Sequential Plackett-Luce / plausible-rival $\epsilon$-masked slot selection enforces cluster round-robins, per-interest shortlist quotas, and Maximal Marginal Relevance (MMR) discovery slots while logging exact conditional selection probabilities and hex `support` bitmasks for Off-Policy Evaluation (IPS, SNIPS, Doubly Robust).
 - **Closed-Loop Learning With Causal Guardrails**: When configured with a nonzero objective and attested telemetry coverage, Tiny Rec privately logs post-draw `shadow_signals`, screens multi-pass residual Vowpal Wabbit models (with **Linear-PAL position debiasing**) via paired actor-cluster bootstrap ablations, and runs a **14-day 10% user-randomized canary trial** requiring Sample Ratio Mismatch ($p \ge 0.001$), Welch 95% CI lift, and `38 ms` p95 latency / fill / negative-feedback guardrails before full adoption.
-- **Single-Node Simplicity, Multi-Core & Horizontal Fleet Scale**: Runs on Python 3.11 (macOS, Linux `x86_64`/`aarch64`, Windows `x64`, or [`Dockerfile`](Dockerfile)) with lock-free WAL snapshot scoring across CPU threads, `< 0.5 ms` incremental Base + Delta document and edge updates (`100k` 384-d docs in `89.4 MiB` heap / `7.8 ms` p50; `100k` 1.2M-edge graph in `+8.0 MiB` heap / `0.65 ms` walk; `1M` docs in `891 MiB` heap / `20.2–22.5 ms` p50), and **shared-nothing horizontal scaling** across isolated `app`/tenant SQLite shards behind standard L7 HTTP routing.
+- **Single-Node Simplicity, Multi-Core & Horizontal Fleet Scale**: Runs on Python 3.11–3.14 (macOS, Linux `x86_64`/`aarch64`, Windows `x64`, or [`Dockerfile`](Dockerfile)) with lock-free WAL snapshot scoring across CPU threads, `< 0.5 ms` incremental Base + Delta document and edge updates (`100k` 384-d docs in `89.4 MiB` heap / `7.8 ms` p50; `100k` 1.2M-edge graph in `+8.0 MiB` heap / `0.65 ms` walk; `1M` docs in `891 MiB` heap / `20.2–22.5 ms` p50), and **shared-nothing horizontal scaling** across isolated `app`/tenant SQLite shards behind standard L7 HTTP routing.
 
 ---
 
@@ -71,7 +71,7 @@ Tiny Rec occupies the architectural gap between **stateless vector databases**, 
 
 ### 1. Run a Complete Recommendation & Feedback Loop
 
-From a checkout with [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.11, run [`examples/first_feed.py`](examples/first_feed.py) against an in-process temporary SQLite database:
+From a checkout with [`uv`](https://docs.astral.sh/uv/getting-started/installation/) and Python 3.11–3.14, run [`examples/first_feed.py`](examples/first_feed.py) against an in-process temporary SQLite database:
 
 ```sh
 env -u TINY_REC_TOKEN uv run --locked python examples/first_feed.py
@@ -90,13 +90,13 @@ Next    Choosing a lens for portrait photography
 ### 2. Start the HTTP Server (`uv` or `Docker`)
 
 ```sh
-# Local Python 3.11 environment
-uv sync --locked --no-dev --python 3.11
+# Local Python 3.11–3.14 environment
+uv sync --locked --no-dev
 export TINY_REC_CREDENTIALS='{"local-demo-token":{"app":"demo","scopes":["catalog","policy","recommend","events"]}}'
 uv run --locked --no-dev tiny-rec serve --host 127.0.0.1 --port 8000 --db .tiny-rec/service.sqlite
 ```
 
-Or run via Docker on any host without installing Python 3.11 locally:
+Or run via Docker on any host without installing Python locally:
 
 ```sh
 docker build -t tiny-rec .
@@ -218,7 +218,7 @@ Tiny Rec is engineered as a **reproducible, publication-grade baseline** for sma
 ### Reproduce Offline Gates & Benchmarks Locally
 
 ```sh
-uv sync --locked --group dev --group eval --python 3.11
+uv sync --locked --group dev --group eval
 
 # Quality & retrieval regression gates (use fresh output paths)
 uv run --locked --group eval python -m evals cases    --gates evals/gates.json          --output /tmp/cases.json    --plot /tmp/cases.png
@@ -248,10 +248,10 @@ uv run --locked --group eval python -m evals bench --fast-load --documents 25000
 
 ## Development
 
-Run the core checks locally with Python 3.11 and the locked development tools.
+Run the core checks locally with Python 3.11–3.14 and the locked development tools.
 
 ```sh
-uv sync --locked --group dev --group eval --python 3.11
+uv sync --locked --group dev --group eval
 uv run --no-sync ruff check src evals examples simulations tests
 uv run --no-sync ty check src evals examples simulations tests
 uv run --no-sync pytest -q -ra --durations=10

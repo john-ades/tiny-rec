@@ -10,10 +10,10 @@ Tiny Rec ships a comprehensive, read-only evaluation and benchmarking harness (`
 
 ## Command Overview & Safety Invariants
 
-Install the optional `eval` dependency group (`onnxruntime`, `tokenizers`, `huggingface-hub`, `matplotlib`, `psutil`, `httpx`, `packaging`) in a Python 3.11 checkout:
+Install the optional `eval` dependency group (`onnxruntime`, `tokenizers`, `huggingface-hub`, `matplotlib`, `psutil`, `httpx`, `packaging`) in a Python 3.11–3.14 checkout:
 
 ```sh
-uv sync --locked --group eval --python 3.11
+uv sync --locked --group eval
 ```
 
 Every `python -m evals` subcommand enforces four reproducibility and safety invariants:

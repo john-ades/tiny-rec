@@ -1,6 +1,6 @@
 # Simulations
 
-From a source checkout, start the ten example hosts with Python 3.11.
+From a source checkout, start the ten example hosts with Python 3.11–3.14.
 
 ```sh
 uv run --locked python -m simulations

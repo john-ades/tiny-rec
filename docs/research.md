@@ -378,7 +378,7 @@ To support live catalog mutations, multi-core concurrency, and horizontal fleet 
 
 ## 9. Empirical Evaluation, Staged Ablations & Negative Results
 
-All experiments below are reproducible from a clean Python 3.11 checkout via `python -m evals` and `pytest` without external services or GPUs. Hyperparameters ($\tau = 0.06$, cone quantile $0.30$ capped at $0.78$, plausible margin $0.25$, `PERSONAL_SCALE = 0.22`, total-step $\lambda_2 = 0.02 / \max(100, N \cdot E)$) were selected strictly on validation splits; reserved `--split test` evaluations were executed single-touch after freezing parameters.
+All experiments below are reproducible from a clean Python 3.11–3.14 checkout via `python -m evals` and `pytest` without external services or GPUs. Hyperparameters ($\tau = 0.06$, cone quantile $0.30$ capped at $0.78$, plausible margin $0.25$, `PERSONAL_SCALE = 0.22`, total-step $\lambda_2 = 0.02 / \max(100, N \cdot E)$) were selected strictly on validation splits; reserved `--split test` evaluations were executed single-touch after freezing parameters.
 
 ### 9.1 Staged Multi-Interest & Signed-Feedback Ablation (`evals/adaptive`)
 
@@ -548,7 +548,7 @@ Transparent reporting of what *failed*, showed null effect, or was rejected is e
 ### Reproducing All Benchmarks
 
 ```sh
-uv sync --locked --group dev --group eval --python 3.11
+uv sync --locked --group dev --group eval
 uv run --locked --group eval pytest -q
 uv run --locked --group eval python -m evals cases    --gates evals/gates.json          --output /tmp/cases.json
 uv run --locked --group eval python -m evals hybrid   --gates evals/hybrid-gates.json   --output /tmp/hybrid.json
