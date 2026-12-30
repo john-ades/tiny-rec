@@ -359,6 +359,11 @@ def test_payload_size_limit_recommend_limit_bound_and_sqlite_lock_503(
 ):
     path = tmp_path / "hardened.sqlite"
     app = create_app(path, CREDS, max_body_bytes=512)
+    anon = TestClient(app)
+    health_ok = anon.get("/healthz")
+    assert health_ok.status_code == 200
+    assert health_ok.json() == {"status": "ok"}
+    assert "/healthz" not in anon.get("/openapi.json").json()["paths"]
     client = TestClient(app, headers=HEADERS)
     client.put(
         "/v1/surfaces/home/policy", json={"revision": 1, "actions": {}}
@@ -421,6 +426,9 @@ def test_payload_size_limit_recommend_limit_bound_and_sqlite_lock_503(
     )
     assert res_busy.status_code == 503
     assert res_busy.json()["code"] == "unavailable"
+    health_busy = anon.get("/healthz")
+    assert health_busy.status_code == 503
+    assert health_busy.json()["code"] == "unavailable"
 
 
 def test_prune_protects_active_windows_compacts_audits_and_cleans_inventories(

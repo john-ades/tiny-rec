@@ -1,9 +1,11 @@
 # Simulations
 
-From a source checkout, start the ten example hosts with Python 3.11–3.14.
+From a source checkout, start the ten example hosts with Python 3.11–3.14 (or via Docker Compose without a local Python setup).
 
 ```sh
 uv run --locked python -m simulations
+# Or via Docker:
+docker compose --profile demo up
 ```
 
 Visit [127.0.0.1:8765](http://127.0.0.1:8765/). No separate Tiny Rec server, credentials, encoder, or frontend build is required. The command binds to loopback. Use fictitious credentials. This demo is for one local machine.

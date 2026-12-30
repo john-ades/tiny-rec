@@ -79,6 +79,15 @@ def create_app(
     api = FastAPI(title="Tiny Rec", lifespan=adaptive.lifespan(db_path, now))
     api.openapi = lambda: CONTRACT
 
+    @api.get("/healthz", include_in_schema=False)
+    async def healthz():
+        def check():
+            with handle_busy(), closing(open_db()) as db:
+                db.execute("SELECT 1").fetchone()
+            return {"status": "ok"}
+
+        return await run_in_threadpool(check)
+
     @api.exception_handler(engine.Failure)
     async def error(_, exc):
         return JSONResponse(

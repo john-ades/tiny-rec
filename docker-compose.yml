@@ -1,0 +1,30 @@
+services:
+  tiny-rec:
+    build:
+      context: .
+      target: service
+    image: tiny-rec:1.0.0
+    ports:
+      - "${TINY_REC_BIND:-127.0.0.1:8000}:8000"
+    environment:
+      TINY_REC_CREDENTIALS: >-
+        {"local-demo-token":{"app":"demo","scopes":["catalog","policy","recommend","events","outcomes","profiles"]}}
+    volumes:
+      - tiny-rec-data:/data
+    restart: unless-stopped
+
+  simulations:
+    profiles: ["demo"]
+    build:
+      context: .
+      target: simulations
+    image: tiny-rec-simulations:1.0.0
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - tiny-rec-simulations:/data
+    restart: unless-stopped
+
+volumes:
+  tiny-rec-data:
+  tiny-rec-simulations:

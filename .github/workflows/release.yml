@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify git tag matches package and OpenAPI versions
+        run: |
+          python3 - <<'PY'
+          import ast, os, pathlib, re, sys, tomllib
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          if not tag.startswith("v") or len(tag) < 2:
+              sys.exit(f"Expected tag starting with 'v', got {tag!r}")
+          expected = tag[1:]
+
+          pyproject_ver = tomllib.loads(pathlib.Path("pyproject.toml").read_text())["project"]["version"]
+          init_tree = ast.parse(pathlib.Path("src/tiny_rec/__init__.py").read_text())
+          init_ver = next(
+              ast.literal_eval(node.value)
+              for node in init_tree.body
+              if isinstance(node, ast.Assign)
+              and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets)
+          )
+          openapi_match = re.search(
+              r"^info:\s*(?:\n  [^\n]+)*?\n  version:\s*['\"]?([^'\"\s]+)['\"]?",
+              pathlib.Path("src/tiny_rec/openapi.yaml").read_text(),
+              re.MULTILINE,
+          )
+          openapi_ver = openapi_match.group(1) if openapi_match else None
+
+          versions = {
+              "tag": expected,
+              "pyproject.toml": pyproject_ver,
+              "tiny_rec.__version__": init_ver,
+              "openapi.yaml": openapi_ver,
+          }
+          if len(set(versions.values())) != 1:
+              sys.exit(f"Version mismatch across release metadata: {versions}")
+          print(f"Verified consistent release version: {expected}")
+          PY
+
+  verify:
+    needs: check-version
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: pypi
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.12.21"
+          enable-cache: false
+      - name: Build and smoke-test sdist and wheel
+        shell: bash
+        run: |
+          expected="${GITHUB_REF_NAME#v}"
+          uv build --clear --no-create-gitignore --out-dir "$RUNNER_TEMP/dist"
+          ls -lh "$RUNNER_TEMP/dist"
+          wheels=("$RUNNER_TEMP/dist/"*.whl)
+          sdists=("$RUNNER_TEMP/dist/"*.tar.gz)
+          [[ ${#wheels[@]} -eq 1 && ${#sdists[@]} -eq 1 ]]
+          [[ "$(basename "${wheels[0]}")" == "tiny_rec-${expected}-py3-none-any.whl" ]]
+          [[ "$(basename "${sdists[0]}")" == "tiny_rec-${expected}.tar.gz" ]]
+          uv venv --python 3.11 "$RUNNER_TEMP/smoke"
+          uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "${wheels[0]}"
+          [[ "$("$RUNNER_TEMP/smoke/bin/tiny-rec" --version)" == "tiny-rec ${expected}" ]]
+      - name: Publish to PyPI via Trusted Publishing
+        run: uv publish --trusted-publishing always "$RUNNER_TEMP/dist/"*.whl "$RUNNER_TEMP/dist/"*.tar.gz

@@ -11,6 +11,7 @@ from .data import load
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data", type=Path, default=Path(".tiny-rec/simulations"))
     parser.add_argument(
@@ -30,7 +31,7 @@ def main():
         print(f"Loaded {len(source.items)} {slug}", flush=True)
     uvicorn.run(
         create_app(args.data, sources),
-        host="127.0.0.1",
+        host=args.host,
         port=args.port,
         access_log=False,
     )

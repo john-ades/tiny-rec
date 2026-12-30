@@ -10,7 +10,7 @@ This guide covers production deployment topologies, the complete 13-command `tin
 
 ### 1. Local / Bare-Metal Service (`uv` + `systemd`)
 
-Tiny Rec runs on **Python 3.11–3.14** (prebuilt wheels for macOS, Linux `x86_64`/`aarch64`, and Windows `x64`) with zero network calls or GPU drivers. Bind `tiny-rec serve` to loopback (`127.0.0.1`) or a private VPC interface behind your application backend:
+Tiny Rec runs on **Python 3.11–3.14** (prebuilt wheels for macOS, Linux `glibc` `x86_64`/`aarch64`, and Windows `x64`; avoid Alpine/`musl` Linux, where `vowpalwabbit` and `scikit-learn` lack prebuilt wheels and fall back to C++/Boost compilation) with zero network calls or GPU drivers. Bind `tiny-rec serve` to loopback (`127.0.0.1`) or a private VPC interface behind your application backend:
 
 ```sh
 uv sync --locked --no-dev
@@ -61,11 +61,15 @@ By default the benchmark publishes documents over HTTP. `--fast-load` writes bat
 >
 > HTTP recommendations release their WAL read snapshot before scoring. A short `BEGIN IMMEDIATE` transaction validates the inputs and commits the decision and impressions together. Concurrent changes can force one fresh draw inside that write transaction. Cold inventory writes, large slates, long histories and retries can take longer than warm commits. Retry a busy response with the original request ID and payload.
 
-### 2. Container Deployment (`Dockerfile`)
+### 2. Container Deployment (`Dockerfile` & `docker-compose.yml`)
 
-The repository [`Dockerfile`](../Dockerfile) builds a minimal `python:3.11-slim` image by default (configurable via `--build-arg PYTHON_VERSION=3.14`) running as non-root user `tinyrec` with `/data` mounted as a persistent volume:
+The repository [`Dockerfile`](../Dockerfile) uses a two-stage `python:3.11-slim` (`glibc`) build by default (configurable via `--build-arg PYTHON_VERSION=3.14`) so multi-arch `linux/amd64` and `linux/arm64` images install entirely from prebuilt `manylinux` wheels without retaining `uv` or build caches in the final layer. The runtime image pins BLAS thread pools to 1 thread per operation, runs as non-root user `tinyrec` with `/data` mounted as a persistent volume, and monitors storage liveness via `GET /healthz`:
 
 ```sh
+# Quick local startup with sample demo credentials (override TINY_REC_CREDENTIALS in production)
+docker compose up -d
+
+# Or build and run directly
 docker build -t tiny-rec:1.0.0 .
 
 docker run -d --name tiny-rec \
@@ -74,6 +78,8 @@ docker run -d --name tiny-rec \
   -e TINY_REC_CREDENTIALS='{"prod-token":{"app":"storefront","scopes":["catalog","policy","recommend","events"]}}' \
   tiny-rec:1.0.0
 ```
+
+To launch the 10-app interactive showcase in a loopback-bound container on `http://127.0.0.1:8765/`, use the optional `simulations` build target (`docker compose --profile demo up` or `docker build --target simulations -t tiny-rec-simulations .`).
 
 Run operator CLI subcommands against the mounted `/data/service.sqlite` directly inside the container:
 

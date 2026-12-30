@@ -1,25 +1,62 @@
+# Use Debian slim (glibc) rather than Alpine (musl): vowpalwabbit and scikit-learn
+# publish prebuilt manylinux wheels for linux/amd64 and linux/arm64, avoiding C++/Boost builds.
 ARG PYTHON_VERSION=3.11
-FROM python:${PYTHON_VERSION}-slim
 
-COPY --from=ghcr.io/astral-sh/uv:0.7.12 /uv /usr/local/bin/uv
+FROM python:${PYTHON_VERSION}-slim AS builder
 
-ENV PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1 \
-    UV_COMPILE_BYTECODE=1
+COPY --from=ghcr.io/astral-sh/uv:0.12.21 /uv /usr/local/bin/uv
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3
 
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE ./
-COPY src ./src
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-editable --no-install-project
 
-RUN uv sync --locked --no-dev --no-editable \
-    && groupadd --system tinyrec \
+COPY README.md LICENSE ./
+COPY src ./src
+RUN uv sync --locked --no-dev --no-editable
+
+FROM python:${PYTHON_VERSION}-slim AS runtime-base
+
+# Limit BLAS thread pools to 1 thread per operation so concurrent FastAPI worker
+# threads do not oversubscribe CPU cores.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    OPENBLAS_NUM_THREADS=1 \
+    OMP_NUM_THREADS=1 \
+    MKL_NUM_THREADS=1 \
+    BLIS_NUM_THREADS=1 \
+    VECLIB_MAXIMUM_THREADS=1 \
+    PATH="/app/.venv/bin:$PATH"
+
+WORKDIR /app
+RUN groupadd --system tinyrec \
     && useradd --system --gid tinyrec --home-dir /data --create-home tinyrec \
     && chown -R tinyrec:tinyrec /data
+COPY --from=builder /app/.venv /app/.venv
 
-ENV PATH="/app/.venv/bin:$PATH"
+# Optional 10-app interactive showcase:
+#   docker build --target simulations -t tiny-rec-simulations .
+FROM runtime-base AS simulations
+COPY simulations ./simulations
+USER tinyrec
+VOLUME ["/data"]
+EXPOSE 8765
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/catalogs', timeout=3).read()"]
+ENTRYPOINT ["python", "-m", "simulations"]
+CMD ["--host", "0.0.0.0", "--port", "8765", "--data", "/data/simulations"]
+
+# Default production service image:
+#   docker build -t tiny-rec .
+FROM runtime-base AS service
 USER tinyrec
 VOLUME ["/data"]
 EXPOSE 8000
-
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).read()"]
 ENTRYPOINT ["tiny-rec"]
 CMD ["serve", "--host", "0.0.0.0", "--port", "8000", "--db", "/data/service.sqlite"]

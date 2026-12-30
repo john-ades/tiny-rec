@@ -9,7 +9,7 @@
     <a href="https://github.com/john-ades/tiny-rec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/john-ades/tiny-rec/ci.yml?branch=main&label=CI" alt="CI Status" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.0.0-b43c1c" alt="Version 1.0.0" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11--3.14-116150" alt="Python 3.11–3.14" /></a>
-    <a href="Dockerfile"><img src="https://img.shields.io/badge/wheel-114%20KB%20%C2%B7%20CPU--only-222720" alt="114 KB Wheel · CPU-Only" /></a>
+    <a href="Dockerfile"><img src="https://img.shields.io/badge/wheel-141%20KB%20%C2%B7%20CPU--only-222720" alt="141 KB Wheel · CPU-Only" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-blue" alt="0BSD License" /></a>
   </p>
 
@@ -87,25 +87,34 @@ Saved   Photographing the night sky
 Next    Choosing a lens for portrait photography
 ```
 
-### 2. Start the HTTP Server (`uv` or `Docker`)
+### 2. Start the HTTP Server (`pip`, `uv`, or `Docker`)
 
 ```sh
-# Local Python 3.11–3.14 environment
-uv sync --locked --no-dev
+# Install from PyPI (or run directly without installing via `uvx tiny-rec serve ...`)
+pip install tiny-rec
 export TINY_REC_CREDENTIALS='{"local-demo-token":{"app":"demo","scopes":["catalog","policy","recommend","events"]}}'
+tiny-rec serve --host 127.0.0.1 --port 8000 --db .tiny-rec/service.sqlite
+```
+
+From a repository checkout with `uv`:
+
+```sh
+uv sync --locked --no-dev
 uv run --locked --no-dev tiny-rec serve --host 127.0.0.1 --port 8000 --db .tiny-rec/service.sqlite
 ```
 
-Or run via Docker on any host without installing Python locally:
+Or run via Docker Compose (or `docker build`) on any host without installing Python locally:
 
 ```sh
+docker compose up -d
+# Or build and run manually:
 docker build -t tiny-rec .
 docker run --rm -p 127.0.0.1:8000:8000 -v tiny-rec-data:/data \
   -e TINY_REC_CREDENTIALS='{"local-demo-token":{"app":"demo","scopes":["catalog","policy","recommend","events"]}}' \
   tiny-rec
 ```
 
-Interactive OpenAPI 3.1 explorer: `http://127.0.0.1:8000/docs` · Raw contract: [`src/tiny_rec/openapi.yaml`](src/tiny_rec/openapi.yaml).
+Interactive OpenAPI 3.1 explorer: `http://127.0.0.1:8000/docs` · Liveness probe: `http://127.0.0.1:8000/healthz` · Raw contract: [`src/tiny_rec/openapi.yaml`](src/tiny_rec/openapi.yaml).
 
 ---
 
@@ -142,7 +151,7 @@ uv run --locked --group granite python -m examples.granite_embeddings
 uv run --locked --group granite python -m examples.dense_first
 ```
 
-*(Note: The core `tiny-rec` package contains no encoder dependencies. The optional `granite` group runs a pinned 97M multilingual ONNX model in the host example.)*
+*(Note: The core `tiny-rec` package contains no encoder dependencies. The optional `granite` extra (`pip install "tiny-rec[granite]"` or `uv run --group granite`) runs a pinned 97M multilingual ONNX model in the host example.)*
 
 ### Autonomous Dense-First Learning
 
@@ -171,6 +180,8 @@ Launch **ten self-contained local web applications** backed by real public catal
 
 ```sh
 uv run --locked python -m simulations
+# Or run via Docker without a local Python environment:
+docker compose --profile demo up
 ```
 
 Open **`http://127.0.0.1:8765/`**, pick any app, create a fictitious local account, choose starting preferences, and watch **Personalization scores (`-100` to `+100`)** and **`Via` graph bridge badges** shift live as you search, read for 8 seconds, rate items, or undo ratings in **Activity**:
@@ -213,7 +224,7 @@ Tiny Rec is engineered as a **reproducible, publication-grade baseline** for sma
 | **250k–1M Spherical `IVF-Flat` Scale** (384-d `cascade`, `<1.5%` index RAM) | `250k` (16-ref + 1-hide) / `1,000,000` (1-seed) p50 & catalog heap | **`22.02 ms` p50 (`223.0 MiB` heap)** at `250k` · **`20.16 ms` p50 (`891.1 MiB` heap)** at `1M` |
 | **100k–1M Graph CSR & `IVF ∪ Graph`** (`6–12` edges/doc, `16,384`-edge cap) | `100k` `1.2M`-edge CSR & signed walk / `1M` (`384-d` + `6M` edges) `cascade` p50 | **`8.02 MiB` CSR · `0.65 ms` 16-ref walk · `0.41 ms` 10-edge delta** · **`22.54 ms` p50 at `1M`** (`11.1%` dense rows scored) |
 | **3-Space Hybrid Memory & Rerank** (`dense+sparse+MaxSim`) | `25k` 3-space `cascade` p50 & heap / `1k` learned VW rerank p95 | **`15.22 ms` p50 (`63.5 MiB` heap, `-81.5%` RAM)** · `1k` learned rerank **`4.49 ms` p50 / `4.69 ms` p95** |
-| **Storage, Delta Ledgers & Packaging** | Per-doc RAM & disk / 1-hide delta inventory / wheel size | **`~0.96 KB/doc` RAM · `2,138 B/doc` disk** · **`101 B` hide-delta** (vs. `504 KB`) · **`114 KB`** wheel |
+| **Storage, Delta Ledgers & Packaging** | Per-doc RAM & disk / 1-hide delta inventory / wheel size | **`~0.96 KB/doc` RAM · `2,138 B/doc` disk** · **`101 B` hide-delta** (vs. `504 KB`) · **`141 KB`** wheel |
 
 ### Reproduce Offline Gates & Benchmarks Locally
 
@@ -267,6 +278,10 @@ The [CI workflow](.github/workflows/ci.yml) runs on Ubuntu for every push and pu
 request (and adds macOS on release tags, scheduled runs, and manual dispatches),
 limits BLAS to one thread per operation, runs the offline examples and benchmark,
 and tests a wheel built from the source distribution in a fresh environment.
+Pushing a `v*` tag triggers the [release workflow](.github/workflows/release.yml),
+which verifies version consistency across `pyproject.toml`, `tiny_rec.__version__`,
+and `openapi.yaml`, runs the full Ubuntu + macOS CI matrix, and publishes the signed
+`sdist` and `wheel` to PyPI via OIDC Trusted Publishing.
 
 ---
 

@@ -79,7 +79,7 @@ flowchart TD
 | Module | Lines | Primary Responsibility |
 | --- | ---: | --- |
 | [`__init__.py`](../src/tiny_rec/__init__.py) | 18 | Package version (`1.0.0`) and lazy public exports (`create_app`, `Engine`, `Failure`). |
-| [`api.py`](../src/tiny_rec/api.py) | 267 | FastAPI server, bearer scope authentication, streaming payload-size enforcement (`16 MiB`), finite-JSON + Draft 2020-12 OpenAPI validation, lock-free threadpool recommendation dispatch (`recommend_concurrent`), and `503` lock backpressure. |
+| [`api.py`](../src/tiny_rec/api.py) | 276 | FastAPI server, `/healthz` storage liveness probe, bearer scope authentication, streaming payload-size enforcement (`16 MiB`), finite-JSON + Draft 2020-12 OpenAPI validation, lock-free threadpool recommendation dispatch (`recommend_concurrent`), and `503` lock backpressure. |
 | [`openapi.yaml`](../src/tiny_rec/openapi.yaml) | 881 | Authoritative OpenAPI 3.1 contract loaded at runtime to validate every `/v1/*` request and served at `/openapi.json`. |
 | [`cli.py`](../src/tiny_rec/cli.py) | 378 | `tiny-rec` command-line interface covering all 13 subcommands plus `--vector-dtype` and `--ivf-min-docs` serving options. |
 | [`store.py`](../src/tiny_rec/store.py) | 174 | Weakref-capable SQLite `Connection` factory (`WAL`, `foreign_keys=ON`, `busy_timeout=30000`, `synchronous=NORMAL`), canonical JSON serialization (`allow_nan=False`), transparent `zlib` audit decompression, SHA-256 digests, and idempotent initialization of 27 core tables and 2 scorer tables. |
