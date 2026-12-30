@@ -7,10 +7,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
-
 jobs:
   check-version:
     runs-on: ubuntu-latest
@@ -63,7 +59,12 @@ jobs:
     needs: verify
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    environment: pypi
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
+    environment:
+      name: pypi
+      url: https://pypi.org/p/tiny-rec
     permissions:
       contents: read
       id-token: write
@@ -86,7 +87,7 @@ jobs:
           [[ ${#wheels[@]} -eq 1 && ${#sdists[@]} -eq 1 ]]
           [[ "$(basename "${wheels[0]}")" == "tiny_rec-${expected}-py3-none-any.whl" ]]
           [[ "$(basename "${sdists[0]}")" == "tiny_rec-${expected}.tar.gz" ]]
-          uv venv --python 3.11 "$RUNNER_TEMP/smoke"
+          uv venv "$RUNNER_TEMP/smoke"
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "${wheels[0]}"
           [[ "$("$RUNNER_TEMP/smoke/bin/tiny-rec" --version)" == "tiny-rec ${expected}" ]]
       - name: Publish to PyPI via Trusted Publishing
