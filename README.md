@@ -9,6 +9,7 @@
     <a href="https://github.com/john-ades/tiny-rec/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/john-ades/tiny-rec/ci.yml?branch=main&label=CI" alt="CI Status" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-1.0.0-b43c1c" alt="Version 1.0.0" /></a>
     <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.11--3.14-116150" alt="Python 3.11–3.14" /></a>
+    <a href="https://github.com/john-ades/tiny-rec/pkgs/container/tiny-rec"><img src="https://img.shields.io/badge/ghcr.io-amd64%20%C2%B7%20arm64-2496ed" alt="GHCR Multi-Arch Container" /></a>
     <a href="Dockerfile"><img src="https://img.shields.io/badge/wheel-141%20KB%20%C2%B7%20CPU--only-222720" alt="141 KB Wheel · CPU-Only" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-0BSD-blue" alt="0BSD License" /></a>
   </p>
@@ -103,15 +104,15 @@ uv sync --locked --no-dev
 uv run --locked --no-dev tiny-rec serve --host 127.0.0.1 --port 8000 --db .tiny-rec/service.sqlite
 ```
 
-Or run via Docker Compose (or `docker build`) on any host without installing Python locally:
+Or run the prebuilt multi-arch container (`linux/amd64` and `linux/arm64`) from GitHub Container Registry without cloning the repository or installing Python locally:
 
 ```sh
-docker compose up -d
-# Or build and run manually:
-docker build -t tiny-rec .
 docker run --rm -p 127.0.0.1:8000:8000 -v tiny-rec-data:/data \
   -e TINY_REC_CREDENTIALS='{"local-demo-token":{"app":"demo","scopes":["catalog","policy","recommend","events"]}}' \
-  tiny-rec
+  ghcr.io/john-ades/tiny-rec:latest
+
+# Or from a repository checkout via Docker Compose (or `docker build -t tiny-rec .`):
+docker compose up -d
 ```
 
 Interactive OpenAPI 3.1 explorer: `http://127.0.0.1:8000/docs` · Liveness probe: `http://127.0.0.1:8000/healthz` · Raw contract: [`src/tiny_rec/openapi.yaml`](src/tiny_rec/openapi.yaml).

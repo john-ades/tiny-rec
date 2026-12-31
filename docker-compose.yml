@@ -3,7 +3,7 @@ services:
     build:
       context: .
       target: service
-    image: tiny-rec:1.0.0
+    image: ghcr.io/john-ades/tiny-rec:${TINY_REC_TAG:-latest}
     ports:
       - "${TINY_REC_BIND:-127.0.0.1:8000}:8000"
     environment:
@@ -18,7 +18,7 @@ services:
     build:
       context: .
       target: simulations
-    image: tiny-rec-simulations:1.0.0
+    image: tiny-rec-simulations:local
     ports:
       - "127.0.0.1:8765:8765"
     volumes:

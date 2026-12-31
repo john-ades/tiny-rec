@@ -8,7 +8,7 @@ The bearer credential selects the isolated **`app` namespace** for every documen
 
 ## Start the service
 
-From a source checkout, use [`uv`](https://docs.astral.sh/uv/) with **Python 3.11–3.14** (or build the repository [`Dockerfile`](../Dockerfile) to run inside an isolated container on any host). The installed service starts completely offline and requires no model downloads, external APIs, or GPUs. For existing `0.1` deployments, read [Upgrading from 0.1](operations.md#upgrading-from-01) before opening an older database file with `1.0`.
+From a source checkout, use [`uv`](https://docs.astral.sh/uv/) with **Python 3.11–3.14** (or pull `ghcr.io/john-ades/tiny-rec` / build [`Dockerfile`](../Dockerfile) to run inside an isolated container on any host). The installed service starts completely offline and requires no model downloads, external APIs, or GPUs. For existing `0.1` deployments, read [Upgrading from 0.1](operations.md#upgrading-from-01) before opening an older database file with `1.0`.
 
 ```sh
 uv sync --locked --no-dev

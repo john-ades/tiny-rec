@@ -61,22 +61,23 @@ By default the benchmark publishes documents over HTTP. `--fast-load` writes bat
 >
 > HTTP recommendations release their WAL read snapshot before scoring. A short `BEGIN IMMEDIATE` transaction validates the inputs and commits the decision and impressions together. Concurrent changes can force one fresh draw inside that write transaction. Cold inventory writes, large slates, long histories and retries can take longer than warm commits. Retry a busy response with the original request ID and payload.
 
-### 2. Container Deployment (`Dockerfile` & `docker-compose.yml`)
+### 2. Container Deployment (`ghcr.io`, `Dockerfile` & `docker-compose.yml`)
 
-The repository [`Dockerfile`](../Dockerfile) uses a two-stage `python:3.11-slim` (`glibc`) build by default (configurable via `--build-arg PYTHON_VERSION=3.14`) so multi-arch `linux/amd64` and `linux/arm64` images install entirely from prebuilt `manylinux` wheels without retaining `uv` or build caches in the final layer. The runtime image pins BLAS thread pools to 1 thread per operation, runs as non-root user `tinyrec` with `/data` mounted as a persistent volume, and monitors storage liveness via `GET /healthz`:
+Tagged releases automatically publish multi-arch (`linux/amd64` and `linux/arm64`) service images to **GitHub Container Registry** (`ghcr.io/john-ades/tiny-rec`, tagged as `:X.Y.Z`, `:X.Y`, `:X`, and `:latest`). The [`Dockerfile`](../Dockerfile) uses a two-stage `python:3.11-slim` (`glibc`) build by default (configurable via `--build-arg PYTHON_VERSION=3.14`) so both platforms install entirely from prebuilt `manylinux` wheels without retaining `uv` or build caches in the final layer. The runtime image pins BLAS thread pools to 1 thread per operation, runs as non-root user `tinyrec` with `/data` mounted as a persistent volume, and monitors storage liveness via `GET /healthz`:
 
 ```sh
-# Quick local startup with sample demo credentials (override TINY_REC_CREDENTIALS in production)
-docker compose up -d
-
-# Or build and run directly
-docker build -t tiny-rec:1.0.0 .
-
+# Pull and run a pinned release image directly from GHCR (no checkout required)
 docker run -d --name tiny-rec \
   -p 127.0.0.1:8000:8000 \
   -v tiny-rec-data:/data \
   -e TINY_REC_CREDENTIALS='{"prod-token":{"app":"storefront","scopes":["catalog","policy","recommend","events"]}}' \
-  tiny-rec:1.0.0
+  ghcr.io/john-ades/tiny-rec:1.0.0
+
+# Or from a repository checkout with sample demo credentials (override TINY_REC_CREDENTIALS in production)
+docker compose up -d
+
+# Or build the service target locally from source
+docker build -t tiny-rec:local .
 ```
 
 To launch the 10-app interactive showcase in a loopback-bound container on `http://127.0.0.1:8765/`, use the optional `simulations` build target (`docker compose --profile demo up` or `docker build --target simulations -t tiny-rec-simulations .`).
