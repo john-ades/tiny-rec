@@ -21,6 +21,12 @@ RUN uv sync --locked --no-dev --no-editable
 
 FROM python:${PYTHON_VERSION}-slim AS runtime-base
 
+LABEL org.opencontainers.image.description="Local multi-interest recommendations with Vowpal Wabbit and learned event scoring" \
+      org.opencontainers.image.url="https://github.com/john-ades/tiny-rec" \
+      org.opencontainers.image.source="https://github.com/john-ades/tiny-rec" \
+      org.opencontainers.image.documentation="https://github.com/john-ades/tiny-rec/tree/main/docs" \
+      org.opencontainers.image.licenses="0BSD"
+
 # Limit BLAS thread pools to 1 thread per operation so concurrent FastAPI worker
 # threads do not oversubscribe CPU cores.
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -41,6 +47,7 @@ COPY --from=builder /app/.venv /app/.venv
 # Optional 10-app interactive showcase:
 #   docker build --target simulations -t tiny-rec-simulations .
 FROM runtime-base AS simulations
+LABEL org.opencontainers.image.title="tiny-rec-simulations"
 COPY simulations ./simulations
 USER tinyrec
 VOLUME ["/data"]
@@ -50,9 +57,10 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 \
 ENTRYPOINT ["python", "-m", "simulations"]
 CMD ["--host", "0.0.0.0", "--port", "8765", "--data", "/data/simulations"]
 
-# Default production service image:
+# Default production service image (published to ghcr.io/john-ades/tiny-rec):
 #   docker build -t tiny-rec .
 FROM runtime-base AS service
+LABEL org.opencontainers.image.title="tiny-rec"
 USER tinyrec
 VOLUME ["/data"]
 EXPOSE 8000

@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
-      group: release-${{ github.ref }}
+      group: release-pypi-${{ github.ref }}
       cancel-in-progress: false
     environment:
       name: pypi
@@ -91,4 +91,148 @@ jobs:
           uv pip install --python "$RUNNER_TEMP/smoke/bin/python" "${wheels[0]}"
           [[ "$("$RUNNER_TEMP/smoke/bin/tiny-rec" --version)" == "tiny-rec ${expected}" ]]
       - name: Publish to PyPI via Trusted Publishing
-        run: uv publish --trusted-publishing always "$RUNNER_TEMP/dist/"*.whl "$RUNNER_TEMP/dist/"*.tar.gz
+        shell: bash
+        run: |
+          expected="${GITHUB_REF_NAME#v}"
+          if curl -fsSL -o /dev/null "https://pypi.org/pypi/tiny-rec/${expected}/json"; then
+            echo "tiny-rec ${expected} is already published on PyPI; skipping upload."
+          else
+            uv publish --trusted-publishing always "$RUNNER_TEMP/dist/"*.whl "$RUNNER_TEMP/dist/"*.tar.gz
+          fi
+
+  docker-build:
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build, smoke-test, and push ${{ matrix.arch }} image
+        shell: bash
+        env:
+          ARCH: ${{ matrix.arch }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          expected="${GITHUB_REF_NAME#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:${expected}-${ARCH}"
+
+          docker build --target service \
+            --label "org.opencontainers.image.version=${expected}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "$image" .
+
+          [[ "$(docker run --rm "$image" --version)" == "tiny-rec ${expected}" ]]
+
+          cid="$(docker run -d -p 127.0.0.1:18000:8000 \
+            -e TINY_REC_CREDENTIALS='{"smoke":{"app":"demo","scopes":["recommend"]}}' \
+            "$image")"
+          trap 'docker logs "$cid" 2>&1 || true; docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          healthy=0
+          for _ in {1..60}; do
+            if curl -fsS http://127.0.0.1:18000/healthz | grep -q '"ok"'; then
+              healthy=1
+              break
+            fi
+            sleep 0.25
+          done
+          [[ $healthy -eq 1 ]]
+          trap - EXIT
+          docker rm -f "$cid" >/dev/null
+
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          docker push "$image"
+
+  publish-docker:
+    needs: docker-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: release-docker-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Publish multi-arch GHCR manifest
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          expected="${GITHUB_REF_NAME#v}"
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          tags=(-t "${repo}:${expected}")
+          if [[ "$expected" =~ ^([0-9]+)\.([0-9]+)\.[0-9]+$ ]]; then
+            tags+=(-t "${repo}:${BASH_REMATCH[1]}.${BASH_REMATCH[2]}")
+            (( BASH_REMATCH[1] >= 1 )) && tags+=(-t "${repo}:${BASH_REMATCH[1]}")
+            tags+=(-t "${repo}:latest")
+          fi
+
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+          docker buildx imagetools create "${tags[@]}" \
+            --annotation "index:org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --annotation "index:org.opencontainers.image.description=Local multi-interest recommendations with Vowpal Wabbit and learned event scoring" \
+            --annotation "index:org.opencontainers.image.version=${expected}" \
+            --annotation "index:org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --annotation "index:org.opencontainers.image.licenses=0BSD" \
+            "${repo}:${expected}-amd64" \
+            "${repo}:${expected}-arm64"
+
+  github-release:
+    needs: [publish, publish-docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: release-github-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          expected="${tag#v}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          notes="$RUNNER_TEMP/notes.md"
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$tag" --jq .body > "$notes"
+          cat >> "$notes" <<EOF
+
+          ---
+
+          \`\`\`sh
+          pip install tiny-rec==${expected}
+          docker pull ${image}:${expected}
+          \`\`\`
+          EOF
+
+          flags=(--verify-tag --title "Tiny Rec ${expected}" --notes-file "$notes")
+          [[ "$expected" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || flags+=(--prerelease)
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release edit "$tag" --title "Tiny Rec ${expected}" --notes-file "$notes"
+          else
+            gh release create "$tag" "${flags[@]}"
+          fi
